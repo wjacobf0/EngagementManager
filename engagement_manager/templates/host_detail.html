@@ -268,7 +268,7 @@
     <button type="button" onclick="emShow('add-service')">+ Add port</button>
   </div>
   <table>
-    <thead><tr><th>Port</th><th>Proto</th><th>State</th><th>Service</th><th>Product / version</th><th></th></tr></thead>
+    <thead><tr><th>Port</th><th>Proto</th><th>State</th><th>Service</th><th>Product / version</th><th title="Applications usually found on this port in CTFs and labs. A hint, not a detection.">Commonly</th><th></th></tr></thead>
     <tbody>
       {% for s in services %}
       <tr>
@@ -277,6 +277,10 @@
         <td>{{ s.state }}</td>
         <td>{{ s.service_name or "—" }}</td>
         <td class="muted">{{ (s.banner or s.product or "—") }}{% if s.version %} {{ s.version }}{% endif %}</td>
+        <td>
+          {% set apps = known_apps(s.port, s.protocol) %}
+          {% if apps %}<div class="protos">{% for a in apps %}<span class="proto known-app">{{ a }}</span>{% endfor %}</div>{% else %}<span class="muted">—</span>{% endif %}
+        </td>
         <td class="right nowrap">
           <button class="link small" type="button" onclick="emShow('svc-edit-{{ s.id }}')">Edit</button>
           <form method="post" action="/services/{{ s.id }}/delete" onsubmit="return confirm('Delete port {{ s.port }}/{{ s.protocol }}?')">
@@ -285,7 +289,7 @@
         </td>
       </tr>
       {% else %}
-      <tr><td colspan="6" class="muted">No open ports recorded. Use “+ Add port” or import an nmap scan.</td></tr>
+      <tr><td colspan="7" class="muted">No open ports recorded. Use “+ Add port” or import an nmap scan.</td></tr>
       {% endfor %}
     </tbody>
   </table>

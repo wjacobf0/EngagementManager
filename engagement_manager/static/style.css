@@ -127,6 +127,7 @@ table.gaps .muted.small { display:block; }
   font-family:var(--mono); background:var(--panel-2); border:1px solid var(--border); }
 code.cmd { display:inline-block; white-space:nowrap; background:var(--bg); border:1px solid var(--border);
   padding:4px 8px; font-size:12px; }
+.proto.known-app { font-family:inherit; color:var(--accent); }
 .badge.gap { background:rgba(210,153,34,.15); color:var(--amber); }
 .badge.partial { background:var(--panel-2); color:var(--muted); }
 
