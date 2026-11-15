@@ -14,6 +14,7 @@
     <a href="/hosts" class="{{ 'active' if request.url.path == '/hosts' else '' }}">Hosts</a>
     <a href="/topology" class="{{ 'active' if request.url.path == '/topology' else '' }}">Topology</a>
     <a href="/credentials" class="{{ 'active' if request.url.path == '/credentials' else '' }}">Credentials</a>
+    <a href="/domain-users" class="{{ 'active' if request.url.path == '/domain-users' else '' }}">Domain Users</a>
     <a href="/coverage" class="{{ 'active' if request.url.path == '/coverage' else '' }}">Coverage &amp; Gaps</a>
     <a href="/findings" class="{{ 'active' if request.url.path == '/findings' else '' }}">Findings</a>
     <a href="/scans" class="{{ 'active' if request.url.path == '/scans' else '' }}">Scan Imports</a>
@@ -63,6 +64,13 @@
   // Shared modal helpers (native <dialog>, with a fallback).
   function emShow(id){ const d = document.getElementById(id); if(!d) return; d.showModal ? d.showModal() : d.setAttribute('open',''); }
   function emClose(id){ const d = document.getElementById(id); if(!d) return; d.close ? d.close() : d.removeAttribute('open'); }
+  // Copy the button's data-copy value to the clipboard, with a brief confirmation.
+  function emCopy(btn){
+    const text = btn.getAttribute('data-copy') || '';
+    const done = () => { const o = btn.textContent; btn.textContent = 'copied'; setTimeout(() => { btn.textContent = o; }, 1200); };
+    if (navigator.clipboard && navigator.clipboard.writeText) { navigator.clipboard.writeText(text).then(done, () => {}); }
+    else { const t = document.createElement('textarea'); t.value = text; document.body.appendChild(t); t.select(); try { document.execCommand('copy'); done(); } catch(e){} document.body.removeChild(t); }
+  }
 </script>
 </body>
 </html>

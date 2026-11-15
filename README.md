@@ -85,7 +85,9 @@ The **Scan Imports** page takes nmap XML or NetExec output from the browser.
 Select several files at once and each is imported on its own, so one malformed
 file doesn't stop the rest. Each import records where the scan was run from
 (see [Topology and pivots](#topology-and-pivots)), and you can correct that
-afterwards from the import list.
+afterwards from the import list. You can also delete an import there; the
+hosts, ports, and credentials it merged in stay, since later scans may share
+them.
 
 ### Import scans from the terminal
 
@@ -246,6 +248,117 @@ tried, or tried on only some of the host's protocols) with a suggested command
 for each, plus a full credential-by-host matrix. Hosts where you already have
 admin are left out of the gap list.
 
+## Domain users
+
+The **Domain Users** page is an inventory of the accounts you've enumerated in
+scope — separate from Credentials, which holds the secrets you've actually
+captured. Import a NetExec user listing straight from the browser with
+**Upload nxc list**:
+
+```bash
+nxc ldap dc01 -u user -p pass --users     | tee users.txt
+nxc ldap dc01 -u user -p pass --users-export users.txt   # writes the file directly
+nxc ldap dc01 -u user -p pass -M get-desc-users | tee descs.txt
+nxc smb  dc01 -u user -p pass --rid-brute | tee rids.txt
+```
+
+Save the output to a file and upload it. The parser is tolerant and understands
+several shapes:
+
+- the `--users` table (`Username / Last PW Set / BadPW / Description`), over
+  either the `ldap` or `smb` protocol,
+- the plain username list written by `--users-export`,
+- the `-M get-desc-users` module output (`User: <name> description: <text>`),
+  which fills each account's description — useful for passwords left there,
+- `--rid-brute` output (SMB; only `SidTypeUser` rows are kept, with their RID),
+- older CrackMapExec `DOMAIN\user  badpwdcount: N  desc: ...` lines, and
+- a plain one-username-per-line list (e.g. a grepped export).
+
+The domain comes from a `DOMAIN\` prefix when present, otherwise from the host's
+`(domain:...)` banner. When the export names no domain at all (a plain list, or
+a table with no banner), type one in the **Domain** box on the upload dialog and
+it is applied to those accounts; an explicit `DOMAIN\` prefix in the file still
+wins. Accounts merge by domain and username, so re-importing is safe and later
+runs fill in fields earlier ones left blank.
+
+You can also add, edit, and delete users by hand, clear the whole list, or — if
+an import came in before you set a domain — **Delete N without domain** to drop
+just the domain-less rows and re-upload them with the domain entered. Each row
+shows whether you already hold a credential for that account (matched on domain
+and username, so a local `Administrator` is not mistaken for the domain one), so
+the gap between "accounts that exist" and "accounts we own" is visible at a
+glance.
+
+### Group membership
+
+**Upload groups** attaches LDAP group membership to the matching accounts, so
+each row shows the groups it belongs to (privileged groups highlighted):
+
+```bash
+nxc ldap dc01 -u user -p pass -M groupmembership -o USER=j.doe | tee groups.txt
+nxc ldap dc01 -u user -p pass --groups "Domain Admins"        | tee da.txt
+```
+
+The `-M groupmembership` output names the user and lists their groups, so it
+imports directly. `--groups "<group>"` prints only member names (the group name
+isn't in the output), so type it into the **Group name** field on upload. Edges
+de-duplicate on domain, group, and member, so re-importing is safe.
+
+### LDAP queries: groups and write permissions
+
+**Upload query** imports raw `--query` output and ties it to the matching
+accounts. Returned `memberOf` values feed the Groups column, and the
+DC-computed effective-rights attributes show as the account's **write
+permissions** — the attributes the account you authenticated as may write on
+the queried object, without decoding any binary ACL.
+
+```bash
+# groups a user belongs to
+nxc ldap dc01 -u user -p pass --query "(sAMAccountName=jdoe)" "sAMAccountName memberOf"
+
+# write permissions a user has on a target (run as that user)
+nxc ldap dc01 -u jdoe -p pass --query "(sAMAccountName=victim)" \
+    "sAMAccountName allowedAttributesEffective sDRightsEffective allowedChildClassesEffective"
+```
+
+Note that `memberOf` lists only an account's **direct** groups: it omits the
+primary group (usually Domain Users, held in `primaryGroupID`) and nested
+memberships, so a plain user can come back with no groups at all. For a user's
+complete membership, use `-M groupmembership` (see **Group membership** above)
+rather than a `memberOf` query.
+
+Each object is matched to an account by `sAMAccountName` (include it in the
+attribute list) or the DN's CN, and the domain is read from the DN's `DC=`
+parts. These effective-rights attributes are **per target**: they report what
+the authenticating account can write on the one object you query (empty where it
+has no rights), not a domain-wide list of everything that account controls — for
+that, use BloodHound's outbound object control or NetExec's `daclread` module.
+`allowedAttributesEffective` lists exactly which attributes you can write
+on the target — for a group that includes `member` (you can add yourself), and
+for a user it may include keys enabling targeted Kerberoast or RBCD. Any other
+attributes returned are kept on the account too. Because these rights are
+computed by the DC for the authenticating account, run the query with the creds
+of the user whose write access you're checking. `nTSecurityDescriptor` comes
+back as a raw blob (NetExec doesn't decode it); for a readable "who can write
+what" map use BloodHound or the `daclread` module instead.
+
+### Kerberoast and AS-REP roast results
+
+**Upload roast** attaches NetExec roasting output to the matching accounts:
+
+```bash
+nxc ldap dc01 -u user -p pass --kerberoasting kerb.txt
+nxc ldap dc01 -u user -p pass --asreproast  asrep.txt
+```
+
+Each hash carries the account and realm, so they attach to the enumerated users
+(an account not yet listed is added). A **Roast** badge then marks the account
+as Kerberoastable (with its SPN) or AS-REP-roastable, and the crackable hash is
+stored encrypted and expandable on the row. Use the **Download Kerberoast
+(m13100)** / **Download AS-REP (m18200)** links to pull every hash as a
+hashcat-ready file. Crack it, add the recovered password on the Credentials
+page, and the account's "Credential" badge lights up.
+
 ## Data model
 
 ```
@@ -260,6 +373,10 @@ Engagement                   one assessment; scopes everything below
   Finding                    a vulnerability (severity, impact, steps), optionally per-host
   Reachability               how a host is reached: directly, or via a pivot host and method
   ScanImport                 raw nmap/nxc upload + parsed summary + where it was run from
+  DomainUser                 an enumerated account (domain, username, RID, description),
+                             any Kerberoast/AS-REP hash matched to it (encrypted), and
+                             LDAP --query attributes incl. effective write permissions
+  GroupMembership            a "<member> is in <group>" edge from LDAP, shown on the user
 HostCredential               a credential proven against a host, with access level and protocol
 ```
 

@@ -26,7 +26,8 @@
     never been attempted against that host; <b>Partial</b> means it worked or was tried, but the
     host exposes more auth protocols you haven't used yet. Boxes already owned at admin are hidden
     here — you're done with those. The command is a starting point — fill in the secret (it's on
-    the Credentials page).
+    the Credentials page). Kerberos rows use a ticket cache instead: convert the <code>.kirbi</code>
+    to a <code>.ccache</code> (impacket <code>ticketConverter</code>) and point <code>KRB5CCNAME</code> at it.
   </p>
   <div class="table-wrap">
     <table class="gaps">
@@ -41,7 +42,9 @@
       </thead>
       <tbody>
         {% for c in cov.creds %}
-          {% set is_hash = c.secret_type.value in ['ntlm', 'nt_hash', 'lm_hash'] %}
+          {% set stype = c.secret_type.value %}
+          {% set is_hash = stype in ['ntlm', 'nt_hash', 'lm_hash'] %}
+          {% set is_krb = stype == 'kerberos' %}
           {% set secflag = '-H' if is_hash else '-p' %}
           {% for g in cov.gaps[c.id] %}
           <tr>
@@ -65,7 +68,11 @@
             </td>
             <td>
               {% if g.untried %}
+                {% if is_krb %}
+              <code class="cmd">KRB5CCNAME=ticket.ccache nxc {{ g.untried[0] }} {{ g.host.hostname or g.host.ip }}{% if c.domain %} -d {{ c.domain }}{% endif %} --use-kcache</code>
+                {% else %}
               <code class="cmd">nxc {{ g.untried[0] }} {{ g.host.ip }} -u {{ c.username }}{% if c.domain %} -d {{ c.domain }}{% endif %} {{ secflag }} '&lt;secret&gt;'</code>
+                {% endif %}
               {% else %}<span class="muted">—</span>{% endif %}
             </td>
           </tr>

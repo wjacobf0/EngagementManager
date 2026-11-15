@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import "_ticket_details.html" as tkt %}
 
 {% macro svc_form(action, close_id, svc=None) %}
 <form method="post" action="{{ action }}">
@@ -328,6 +329,41 @@
     </tbody>
   </table>
 </div>
+
+{% if host_tickets %}
+<div class="card">
+  <div class="card-head">
+    <h3>Kerberos tickets valid here</h3>
+    <span class="muted small">{{ host_tickets | length }} held ticket(s) usable against this host</span>
+  </div>
+  <table>
+    <thead><tr><th>Type</th><th>Principal</th><th>Service / scope</th><th>What it grants</th><th></th></tr></thead>
+    <tbody>
+      {% for t in host_tickets %}
+      <tr>
+        <td><span class="badge" title="{{ t.analysis.type_name }}">{{ t.analysis.type }}</span></td>
+        <td class="mono">{% if t.c.domain %}{{ t.c.domain }}\{% endif %}{{ t.analysis.principal }}{% if t.analysis.is_machine %} <span class="muted small">(machine)</span>{% endif %}</td>
+        <td class="mono break">{% if t.analysis.type == 'TGT' %}whole domain ({{ t.analysis.target or t.c.domain }}){% else %}{{ t.analysis.service or "—" }}{% endif %}</td>
+        <td class="muted small">{{ t.analysis.access }}{% if t.analysis.service_use %}<br><span style="opacity:.85">{{ t.analysis.service_use }}</span>{% endif %}</td>
+        <td class="right nowrap">
+          <button class="link small" type="button" onclick="emShow('ticket-{{ t.c.id }}')">Details</button>
+          <a class="link small" href="/credentials/{{ t.c.id }}/ticket">Download</a>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  <p class="muted small">
+    A <b>TGS</b> grants the one named service on this host; a <b>TGT</b> is domain-wide, so it
+    appears on every host in its domain. Use via pass-the-ticket: convert the
+    <code>.kirbi</code> to a <code>.ccache</code> and set <code>KRB5CCNAME</code>. Full flags and
+    notes are on the <a href="/credentials">Credentials</a> page.
+  </p>
+</div>
+{% for t in host_tickets %}
+{{ tkt.ticket_modal(t.c, t.analysis) }}
+{% endfor %}
+{% endif %}
 
 <dialog id="add-cred" class="modal">
   <div class="modal-head"><h3>Add credential</h3><button type="button" class="icon" onclick="emClose('add-cred')" aria-label="Close">✕</button></div>

@@ -37,7 +37,16 @@ def _migrate() -> None:
             ("proof_flag", "VARCHAR"),
             ("nickname", "VARCHAR"),
         ],
-        "credential": [("cracked_encrypted", "VARCHAR")],
+        "credential": [
+            ("cracked_encrypted", "VARCHAR"),
+            ("ticket_filename", "VARCHAR"),
+        ],
+        "domainuser": [
+            ("spn", "VARCHAR"),
+            ("kerberoast_encrypted", "VARCHAR"),
+            ("asrep_encrypted", "VARCHAR"),
+            ("ldap_attrs", "VARCHAR"),
+        ],
     }
     with engine.begin() as conn:
         for table, cols in additions.items():

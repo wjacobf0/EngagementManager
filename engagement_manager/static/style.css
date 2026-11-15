@@ -130,6 +130,18 @@ code.cmd { display:inline-block; white-space:nowrap; background:var(--bg); borde
 .badge.gap { background:rgba(210,153,34,.15); color:var(--amber); }
 .badge.partial { background:var(--panel-2); color:var(--muted); }
 
+/* Domain Users: keep long roast hashes / --query attribute dumps from stretching
+   the table. The hash is one unbroken token, so it must break-all inside a
+   width-capped, scrollable box; attribute lists wrap on their commas. */
+table.domusers details.roast { max-width:460px; }
+table.domusers details.roast > summary { cursor:pointer; }
+.hashrow { display:flex; align-items:flex-start; gap:8px; margin-top:6px; }
+.hashrow .link.small { flex:0 0 auto; }
+.hashbox { display:block; flex:1; min-width:0; max-width:420px; max-height:150px; overflow:auto;
+  padding:6px 8px; font-size:11px; line-height:1.45; background:var(--bg);
+  border:1px solid var(--border); border-radius:6px; word-break:break-all; overflow-wrap:anywhere; }
+.attrline { max-width:440px; overflow-wrap:anywhere; margin-top:2px; }
+
 .badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:12px; font-weight:600; }
 .badge.alive,.badge.active { background:rgba(63,185,80,.15); color:var(--green); }
 .badge.down { background:rgba(248,81,73,.15); color:var(--red); }

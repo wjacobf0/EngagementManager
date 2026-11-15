@@ -5,6 +5,8 @@
       |    |- Service            -- an open port / service on that host
       |- Credential              -- a username + secret (encrypted at rest)
       |- ScanImport              -- a raw nmap/nxc upload + parsed summary
+      |- DomainUser              -- an account enumerated from an nxc user listing
+      |- GroupMembership         -- a "<member> is in <group>" edge from LDAP
     HostCredential               -- which credential works on which host, and how
     Reachability                 -- a reach edge: you get to host X *via* host Y
                                     (via = null means straight from the operator box)
@@ -90,6 +92,14 @@ class Engagement(SQLModel, table=True):
         back_populates="engagement",
         sa_relationship_kwargs={"cascade": "all, delete-orphan"},
     )
+    domain_users: list["DomainUser"] = Relationship(
+        back_populates="engagement",
+        sa_relationship_kwargs={"cascade": "all, delete-orphan"},
+    )
+    group_memberships: list["GroupMembership"] = Relationship(
+        back_populates="engagement",
+        sa_relationship_kwargs={"cascade": "all, delete-orphan"},
+    )
 
 
 class Host(SQLModel, table=True):
@@ -163,6 +173,11 @@ class Credential(SQLModel, table=True):
     secret_type: SecretType = Field(default=SecretType.password)
     source: CredentialSource = Field(default=CredentialSource.manual)
     validated: bool = Field(default=False)
+    # For a Kerberos ticket imported from a mimikatz `.kirbi` export: the
+    # original filename. The raw ticket bytes live base64-encoded inside
+    # secret_encrypted, so one credential row carries the whole ticket and an
+    # engagement stays portable as engagement.db + secret.key.
+    ticket_filename: Optional[str] = None
     notes: Optional[str] = None
     created_at: datetime = Field(default_factory=_utcnow)
 
@@ -310,3 +325,55 @@ class ScanImport(SQLModel, table=True):
     imported_at: datetime = Field(default_factory=_utcnow)
 
     engagement: Optional[Engagement] = Relationship(back_populates="scans")
+
+
+class DomainUser(SQLModel, table=True):
+    """A domain/local account enumerated during the engagement.
+
+    These come from a NetExec user listing (``--users`` / ``--rid-brute``) or
+    are added by hand. They are an inventory of accounts in scope — distinct
+    from Credential, which holds secrets we actually captured. Matching the two
+    by username shows which enumerated accounts we already own.
+    """
+    id: Optional[int] = Field(default=None, primary_key=True)
+    engagement_id: int = Field(foreign_key="engagement.id", index=True)
+    domain: Optional[str] = Field(default=None, index=True)
+    username: str = Field(index=True)
+    rid: Optional[int] = None
+    description: Optional[str] = None
+    bad_pwd_count: Optional[int] = None
+    last_pw_set: Optional[str] = None  # kept as text; NetExec prints dates or "<never>"
+    enabled: Optional[bool] = None
+    source: str = Field(default="manual")  # "nxc" for imports, "manual" otherwise
+    notes: Optional[str] = None
+    # Roast results matched to this account. The SPN (if kerberoastable) is plain
+    # metadata; the crackable hashes are encrypted at rest like other secrets.
+    spn: Optional[str] = None
+    kerberoast_encrypted: Optional[str] = None  # $krb5tgs$... ciphertext
+    asrep_encrypted: Optional[str] = None       # $krb5asrep$... ciphertext
+    # Attributes pulled with LDAP --query (incl. effective write permissions),
+    # stored as a JSON object {attribute: [values]}. memberOf is routed to
+    # GroupMembership instead and not kept here.
+    ldap_attrs: Optional[str] = None
+    created_at: datetime = Field(default_factory=_utcnow)
+
+    engagement: Optional[Engagement] = Relationship(back_populates="domain_users")
+
+
+class GroupMembership(SQLModel, table=True):
+    """One "<member> is in <group>" edge enumerated over LDAP.
+
+    Stored as plain (group, member) name pairs rather than foreign keys so a
+    membership survives whether or not the member is in the DomainUser
+    inventory, and so a group needs no separate table. The Domain Users page
+    joins these to each account by (domain, username) to show its groups.
+    """
+    id: Optional[int] = Field(default=None, primary_key=True)
+    engagement_id: int = Field(foreign_key="engagement.id", index=True)
+    domain: Optional[str] = Field(default=None, index=True)
+    group_name: str = Field(index=True)
+    member: str = Field(index=True)  # the member's sAMAccountName
+    source: str = Field(default="nxc")
+    created_at: datetime = Field(default_factory=_utcnow)
+
+    engagement: Optional[Engagement] = Relationship(back_populates="group_memberships")

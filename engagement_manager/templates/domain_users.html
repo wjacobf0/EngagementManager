@@ -1,0 +1,302 @@
+{% extends "base.html" %}
+
+{% macro user_form(action, close_id, u=None) %}
+<form method="post" action="{{ action }}">
+  <div class="row">
+    <div class="field"><label>Domain</label><input name="domain" value="{{ u.domain or '' if u else '' }}" placeholder="corp.local" /></div>
+    <div class="field grow"><label>Username</label><input name="username" value="{{ u.username if u else '' }}" placeholder="jsmith" required /></div>
+    <div class="field"><label>RID</label><input name="rid" value="{{ u.rid if u and u.rid is not none else '' }}" placeholder="1103" /></div>
+  </div>
+  <div class="field"><label>Description</label><input name="description" value="{{ u.description or '' if u else '' }}" placeholder="account description" /></div>
+  <div class="field"><label>Notes</label><input name="notes" value="{{ u.notes or '' if u else '' }}" placeholder="optional" /></div>
+  <div class="modal-actions">
+    <button type="button" class="secondary" onclick="emClose('{{ close_id }}')">Cancel</button>
+    <button type="submit">Save user</button>
+  </div>
+</form>
+{% endmacro %}
+
+{% block body %}
+<div class="topbar">
+  <h1>Domain Users</h1>
+  <span class="muted small">Accounts enumerated in scope. Captured secrets live on Credentials.</span>
+  {% if active %}<div class="right">
+    <button type="button" class="secondary" onclick="emShow('upload-users')">Upload nxc list</button>
+    <button type="button" class="secondary" onclick="emShow('upload-groups')">Upload groups</button>
+    <button type="button" class="secondary" onclick="emShow('upload-query')">Upload query</button>
+    <button type="button" class="secondary" onclick="emShow('upload-roast')">Upload roast</button>
+    <button type="button" onclick="emShow('new-user')">+ Add user</button>
+  </div>{% endif %}
+</div>
+
+{% if active %}
+{% if notice %}<div class="card"><span class="muted small">{{ notice }}</span></div>{% endif %}
+{% if error %}<div class="card error">{{ error }}</div>{% endif %}
+
+<dialog id="upload-users" class="modal">
+  <div class="modal-head">
+    <h3>Upload NetExec user list</h3>
+    <button type="button" class="icon" onclick="emClose('upload-users')" aria-label="Close">✕</button>
+  </div>
+  <form method="post" action="/domain-users/upload" enctype="multipart/form-data">
+    <p class="muted small">
+      Save a NetExec user enumeration to a file and import it here. The
+      <span class="mono">--users</span> table, <span class="mono">--users-export</span>
+      list, <span class="mono">--rid-brute</span> output, the
+      <span class="mono">-M get-desc-users</span> descriptions, and a plain
+      one-username-per-line list are all understood; a
+      <span class="mono">DOMAIN\</span> prefix or the host's
+      <span class="mono">(domain:...)</span> banner sets the domain. Accounts
+      merge by domain and username, so re-importing is safe. You can select
+      several files at once.
+    </p>
+    <pre class="mono muted wrap code">nxc ldap dc01 -u user -p pass --users | tee users.txt
+nxc ldap dc01 -u user -p pass --users-export users.txt
+nxc ldap dc01 -u user -p pass -M get-desc-users | tee descs.txt
+nxc smb dc01 -u user -p pass --rid-brute | tee rids.txt</pre>
+    <div class="field">
+      <label>Domain (optional)</label>
+      <input name="domain" placeholder="corp.local" />
+      <span class="muted small">Applied to accounts the file doesn't name a domain for (e.g. a plain list). A <span class="mono">DOMAIN\</span> prefix in the file wins.</span>
+    </div>
+    <div class="field">
+      <label>User list file(s)</label>
+      <input type="file" name="files" accept=".txt,.log,.csv,text/plain" multiple required />
+    </div>
+    <div class="modal-actions">
+      <button type="button" class="secondary" onclick="emClose('upload-users')">Cancel</button>
+      <button type="submit">Import</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="upload-groups" class="modal">
+  <div class="modal-head">
+    <h3>Upload group membership</h3>
+    <button type="button" class="icon" onclick="emClose('upload-groups')" aria-label="Close">✕</button>
+  </div>
+  <form method="post" action="/domain-users/groups" enctype="multipart/form-data">
+    <p class="muted small">
+      Upload NetExec LDAP group output to show each account's groups. The
+      <span class="mono">-M groupmembership</span> output names the user and
+      lists their groups directly. For <span class="mono">--groups "Group"</span>
+      (which prints only member names), also fill in the <b>Group name</b> below.
+      Privileged groups are highlighted. You can select several files at once.
+    </p>
+    <pre class="mono muted wrap code">nxc ldap dc01 -u user -p pass -M groupmembership -o USER=j.doe | tee groups.txt
+nxc ldap dc01 -u user -p pass --groups "Domain Admins" | tee da.txt</pre>
+    <div class="row">
+      <div class="field"><label>Domain (optional)</label><input name="domain" placeholder="corp.local" /></div>
+      <div class="field grow"><label>Group name (for a <span class="mono">--groups "…"</span> member list)</label><input name="group" placeholder="Domain Admins" /></div>
+    </div>
+    <div class="field">
+      <label>Group file(s)</label>
+      <input type="file" name="files" accept=".txt,.log,text/plain" multiple required />
+    </div>
+    <div class="modal-actions">
+      <button type="button" class="secondary" onclick="emClose('upload-groups')">Cancel</button>
+      <button type="submit">Import</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="upload-query" class="modal">
+  <div class="modal-head">
+    <h3>Upload LDAP --query results</h3>
+    <button type="button" class="icon" onclick="emClose('upload-query')" aria-label="Close">✕</button>
+  </div>
+  <form method="post" action="/domain-users/query" enctype="multipart/form-data">
+    <p class="muted small">
+      Import <span class="mono">nxc ldap … --query</span> output. The DC-computed
+      effective-rights attributes
+      (<span class="mono">allowedAttributesEffective</span>,
+      <span class="mono">sDRightsEffective</span>,
+      <span class="mono">allowedChildClassesEffective</span>) show as the
+      account's <b>write permissions</b>; any other attributes are kept too.
+      Include <span class="mono">sAMAccountName</span> in the attribute list so
+      each object maps to the right account.
+    </p>
+    <p class="muted small">Write permissions a user has on a target (run as that user — the rights are the authenticating account's):</p>
+    <pre class="mono muted wrap code">nxc ldap dc01 -u jdoe -p pass --query "(sAMAccountName=victim)" "sAMAccountName allowedAttributesEffective sDRightsEffective allowedChildClassesEffective" | tee perms.txt</pre>
+    <p class="muted small"><b>Note:</b> this is <b>per target</b> — it shows what you can write on the one object you query (e.g. <span class="mono">member</span> on a group, or <span class="mono">sDRightsEffective</span> = 4 meaning WriteDACL), and is empty where you have no rights. It is not a domain-wide list of everything the account controls; for that use BloodHound or <span class="mono">-M daclread</span>.</p>
+    <p class="muted small">For a user's <b>AD groups</b>, don't use a <span class="mono">memberOf</span> query — it omits the primary group (Domain Users) and nested groups. Use the group-membership module and import it via <b>Upload groups</b>:</p>
+    <pre class="mono muted wrap code">nxc ldap dc01 -u user -p pass -M groupmembership -o USER=jdoe | tee groups.txt</pre>
+    <div class="field">
+      <label>Domain (optional)</label>
+      <input name="domain" placeholder="corp.local" />
+      <span class="muted small">Used only when the object's DN carries no <span class="mono">DC=</span> domain.</span>
+    </div>
+    <div class="field">
+      <label>Query output file(s)</label>
+      <input type="file" name="files" accept=".txt,.log,text/plain" multiple required />
+    </div>
+    <div class="modal-actions">
+      <button type="button" class="secondary" onclick="emClose('upload-query')">Cancel</button>
+      <button type="submit">Import</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="upload-roast" class="modal">
+  <div class="modal-head">
+    <h3>Upload roast results</h3>
+    <button type="button" class="icon" onclick="emClose('upload-roast')" aria-label="Close">✕</button>
+  </div>
+  <form method="post" action="/domain-users/roast" enctype="multipart/form-data">
+    <p class="muted small">
+      Upload the hash files from NetExec Kerberoasting
+      (<span class="mono">--kerberoasting</span>) or AS-REP roasting
+      (<span class="mono">--asreproast</span>). Each hash names its account and
+      realm, so they attach to the matching enumerated users; an account not yet
+      listed is added. The hashes are stored encrypted and can be downloaded
+      again for cracking. You can select several files at once.
+    </p>
+    <pre class="mono muted wrap code">nxc ldap dc01 -u user -p pass --kerberoasting kerb.txt
+nxc ldap dc01 -u user -p pass --asreproast asrep.txt</pre>
+    <div class="field">
+      <label>Domain (optional)</label>
+      <input name="domain" placeholder="corp.local" />
+      <span class="muted small">Used only if a hash carries no realm. The realm in the hash wins.</span>
+    </div>
+    <div class="field">
+      <label>Hash file(s)</label>
+      <input type="file" name="files" accept=".txt,.log,.hash,text/plain" multiple required />
+    </div>
+    <div class="modal-actions">
+      <button type="button" class="secondary" onclick="emClose('upload-roast')">Cancel</button>
+      <button type="submit">Import</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="new-user" class="modal">
+  <div class="modal-head">
+    <h3>Add domain user</h3>
+    <button type="button" class="icon" onclick="emClose('new-user')" aria-label="Close">✕</button>
+  </div>
+  {{ user_form('/domain-users', 'new-user') }}
+</dialog>
+
+<div class="card">
+  <div class="table-wrap">
+  <table class="domusers">
+    <thead>
+      <tr><th>Domain</th><th>Username</th><th>RID</th><th>Bad PW</th><th>Last PW set</th><th>Description</th><th>Groups</th><th>Write perms</th><th>Roast</th><th>Credential</th><th></th></tr>
+    </thead>
+    <tbody>
+      {% for r in rows %}
+      <tr>
+        <td>{{ r.u.domain or "—" }}</td>
+        <td class="mono">{{ r.u.username }}</td>
+        <td class="mono">{{ r.u.rid if r.u.rid is not none else "—" }}</td>
+        <td class="mono center">{{ r.u.bad_pwd_count if r.u.bad_pwd_count is not none else "—" }}</td>
+        <td class="mono muted">{{ r.u.last_pw_set or "—" }}</td>
+        <td class="muted wrap">{{ r.u.description or "—" }}</td>
+        <td>
+          {% if r.groups %}
+          <div class="protos">
+            {% for g in r.groups %}
+              {% if g.priv %}<span class="badge admin" title="Privileged group">{{ g.name }}</span>
+              {% else %}<span class="proto">{{ g.name }}</span>{% endif %}
+            {% endfor %}
+          </div>
+          {% else %}<span class="muted">—</span>{% endif %}
+        </td>
+        <td>
+          {% if r.write_perms or r.other_attrs %}
+          <details class="roast">
+            <summary>
+              {% if r.write_perms %}<span class="badge admin" title="Write/control rights the queried account holds">writable</span>{% else %}<span class="proto">attrs</span>{% endif %}
+            </summary>
+            {% for w in r.write_perms %}
+            <div class="small attrline"><span class="mono">{{ w.attr }}</span>: <span class="muted">{{ w.vals | join(", ") }}</span></div>
+            {% endfor %}
+            {% for a in r.other_attrs %}
+            <div class="small muted attrline"><span class="mono">{{ a.attr }}</span>: {{ a.vals | join(", ") }}</div>
+            {% endfor %}
+          </details>
+          {% else %}<span class="muted">—</span>{% endif %}
+        </td>
+        <td>
+          {% if r.kerberoast or r.asrep %}
+          <details class="roast">
+            <summary>
+              {% if r.kerberoast %}<span class="badge gap" title="Kerberoastable{% if r.u.spn %} — {{ r.u.spn }}{% endif %}">Kerberoast</span>{% endif %}
+              {% if r.asrep %}<span class="badge gap" title="AS-REP roastable (no Kerberos pre-auth)">AS-REP</span>{% endif %}
+            </summary>
+            {% if r.u.spn %}<div class="muted small">SPN: <span class="mono">{{ r.u.spn }}</span></div>{% endif %}
+            {% if r.kerberoast %}
+            <div class="hashrow">
+              <button type="button" class="link small" data-copy="{{ r.kerberoast }}" onclick="emCopy(this)">copy</button>
+              <code class="hashbox">{{ r.kerberoast }}</code>
+            </div>
+            {% endif %}
+            {% if r.asrep %}
+            <div class="hashrow">
+              <button type="button" class="link small" data-copy="{{ r.asrep }}" onclick="emCopy(this)">copy</button>
+              <code class="hashbox">{{ r.asrep }}</code>
+            </div>
+            {% endif %}
+          </details>
+          {% else %}<span class="muted">—</span>{% endif %}
+        </td>
+        <td>
+          {% if r.cred_validated %}<span class="badge user" title="A validated credential exists for this account">have ✓</span>
+          {% elif r.have_cred %}<span class="badge partial" title="A credential exists for this account">have</span>
+          {% else %}<span class="muted">—</span>{% endif %}
+        </td>
+        <td class="right nowrap">
+          <button class="link small" type="button" onclick="emShow('user-edit-{{ r.u.id }}')">Edit</button>
+          <form method="post" action="/domain-users/{{ r.u.id }}/delete" onsubmit="return confirm('Delete user {{ r.u.username }}?')">
+            <button class="danger small" type="submit">Delete</button>
+          </form>
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="11" class="muted">No domain users yet. Use “Upload nxc list” or “+ Add user”.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</div>
+
+{% if rows %}
+<div class="topbar">
+  <span class="muted small">{{ rows | length }} user(s){% if no_domain_count %}, {{ no_domain_count }} with no domain{% endif %}.</span>
+  <div class="right nowrap">
+    {% if kerberoast_count %}<a class="small" style="margin-right:12px" href="/domain-users/roast/kerberoast">⬇ {{ kerberoast_count }} Kerberoast (m13100)</a>{% endif %}
+    {% if asrep_count %}<a class="small" style="margin-right:12px" href="/domain-users/roast/asrep">⬇ {{ asrep_count }} AS-REP (m18200)</a>{% endif %}
+    {% if no_domain_count %}
+    <form method="post" action="/domain-users/delete-no-domain" style="display:inline"
+          onsubmit="return confirm('Delete the {{ no_domain_count }} user(s) with no domain set?')">
+      <button class="danger small" type="submit">Delete {{ no_domain_count }} without domain</button>
+    </form>
+    {% endif %}
+    <form method="post" action="/domain-users/clear" style="display:inline"
+          onsubmit="return confirm('Delete all {{ rows | length }} enumerated users in this engagement?')">
+      <button class="danger small" type="submit">Clear all</button>
+    </form>
+  </div>
+</div>
+{% endif %}
+
+{% for r in rows %}
+<dialog id="user-edit-{{ r.u.id }}" class="modal">
+  <div class="modal-head">
+    <h3>Edit domain user</h3>
+    <button type="button" class="icon" onclick="emClose('user-edit-{{ r.u.id }}')" aria-label="Close">✕</button>
+  </div>
+  {{ user_form('/domain-users/' ~ r.u.id ~ '/edit', 'user-edit-' ~ r.u.id, r.u) }}
+</dialog>
+{% endfor %}
+{% else %}
+  <div class="card muted">Create an engagement first.</div>
+{% endif %}
+
+<script>
+  // The "Credential" column is computed from the engagement's credentials at
+  // render time. If this page is restored from the back/forward cache (e.g. you
+  // deleted a credential and hit Back), reload so those badges reflect reality.
+  window.addEventListener('pageshow', function (e) { if (e.persisted) location.reload(); });
+</script>
+{% endblock %}

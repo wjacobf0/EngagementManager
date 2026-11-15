@@ -119,14 +119,22 @@ def build_topology(session: Session, engagement_id: int) -> Topology:
     )
 
 
-def graph_payload(topo: Topology) -> dict:
-    """Cytoscape elements: the operator root, host nodes, and reach edges."""
+def graph_payload(topo: Topology, ticket_counts: dict[int, int] | None = None) -> dict:
+    """Cytoscape elements: the operator root, host nodes, and reach edges.
+
+    `ticket_counts` optionally maps a host id to how many Kerberos tickets are
+    valid against it; a non-zero count is shown under the node label.
+    """
+    ticket_counts = ticket_counts or {}
     elements: list[dict] = [
         {"data": {"id": OPERATOR_ID, "label": "Operator box", "kind": "operator"}}
     ]
     for hid, node in topo.nodes.items():
         h = node.host
         label = h.nickname or h.hostname or h.ip
+        n_tickets = ticket_counts.get(hid, 0)
+        if n_tickets:
+            label = f"{label}\n\U0001F3AB {n_tickets}"  # 🎫 N
         elements.append({
             "data": {
                 "id": str(hid),
@@ -135,6 +143,7 @@ def graph_payload(topo: Topology) -> dict:
                 "kind": "pivot" if node.is_pivot else "host",
                 "access": node.access,
                 "depth": node.depth,
+                "tickets": n_tickets,
             }
         })
 

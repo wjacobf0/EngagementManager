@@ -69,6 +69,9 @@
         <td class="muted">{{ s.summary }}</td>
         <td class="right nowrap">
           <button class="link small" type="button" onclick="emShow('scan-vantage-{{ s.id }}')">Edit</button>
+          <form method="post" action="/scans/{{ s.id }}/delete" onsubmit="return confirm('Delete import &quot;{{ s.filename or s.tool }}&quot;? The hosts, ports, and credentials it added are kept.')">
+            <button class="danger small" type="submit">Delete</button>
+          </form>
         </td>
       </tr>
       {% else %}

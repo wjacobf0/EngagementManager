@@ -3,6 +3,9 @@
 Runs as a single local process backed by SQLite. The active engagement is
 remembered in a cookie so links and forms stay clean.
 """
+import base64
+import json
+import re
 from pathlib import Path
 from typing import Optional
 
@@ -14,13 +17,22 @@ from sqlmodel import Session, select
 
 from .crypto import decrypt_secret, encrypt_secret
 from .database import get_session, init_db
-from .ingest import import_nmap, import_nxc
+from .ingest import (
+    import_groups,
+    import_ldap_query,
+    import_nmap,
+    import_nxc,
+    import_nxc_users,
+    import_roast,
+)
 from .models import (
     _utcnow,
     AccessLevel,
     Credential,
     CredentialSource,
+    DomainUser,
     Engagement,
+    GroupMembership,
     Evidence,
     EvidenceKind,
     Exploit,
@@ -90,6 +102,9 @@ def dashboard(request: Request, session: Session = Depends(get_session)):
         creds = session.exec(
             select(Credential).where(Credential.engagement_id == active.id)
         ).all()
+        domain_users = session.exec(
+            select(DomainUser).where(DomainUser.engagement_id == active.id)
+        ).all()
         open_ports = sum(len(h.services) for h in hosts)
         stats = {
             "hosts": len(hosts),
@@ -98,6 +113,7 @@ def dashboard(request: Request, session: Session = Depends(get_session)):
             "creds": len(creds),
             "validated": sum(1 for c in creds if c.validated),
             "rooted": sum(1 for h in hosts if h.proof_flag or h.rooted),
+            "domain_users": len(domain_users),
         }
     return templates.TemplateResponse(
         request, "dashboard.html", _ctx(request, session, stats=stats)
@@ -237,6 +253,7 @@ def host_detail(host_id: int, request: Request, session: Session = Depends(get_s
             session,
             host=host,
             cred_rows=cred_rows,
+            host_tickets=_tickets_for_host(session, host),
             secret_types=list(SecretType),
             access_levels=list(AccessLevel),
             host_findings=host_findings,
@@ -785,6 +802,346 @@ def delete_host_credential(link_id: int, session: Session = Depends(get_session)
 # --------------------------------------------------------------------------- #
 # Credentials
 # --------------------------------------------------------------------------- #
+
+# mimikatz `sekurlsa::tickets /export` names each ticket
+#   [<LUID>]-<group>-<index>-<flags>-<user>@<service>.kirbi
+# writing the service's SPN with '-' where a '/' would go (since '/' is not a
+# legal filename character). Pull the operator-useful fields back out of that.
+_KIRBI_NAME_RE = re.compile(
+    r"^\[(?P<luid>[^\]]*)\]"       # [0;208688]
+    r"-(?P<group>\d+)"            # -0
+    r"-(?P<index>\d+)"            # -0
+    r"-(?P<flags>[0-9a-fA-F]+)"   # -40a50000
+    r"(?:-(?P<rest>.+))?$"         # -eric.wallows@LDAP-DC01.oscp.exam (optional)
+)
+
+# Well-known Windows logon-session LUIDs (the low 32 bits of the [hi;lo] pair).
+# A ticket captured from one of these sessions tells you the context it came
+# from — e.g. a machine-account ticket under the SYSTEM session.
+_WELL_KNOWN_LUID = {
+    0x3e7: "SYSTEM logon session",
+    0x3e6: "anonymous logon session",
+    0x3e5: "LOCAL SERVICE logon session",
+    0x3e4: "NETWORK SERVICE logon session",
+}
+
+# Kerberos ticket flags, most-significant bit first (RFC 4120 / MS-KILE). The
+# hex field in the filename is the TicketFlags bitstring.
+_TICKET_FLAGS = (
+    (0x40000000, "forwardable"),
+    (0x20000000, "forwarded"),
+    (0x10000000, "proxiable"),
+    (0x08000000, "proxy"),
+    (0x04000000, "may-postdate"),
+    (0x02000000, "postdated"),
+    (0x01000000, "invalid"),
+    (0x00800000, "renewable"),
+    (0x00400000, "initial"),      # set on a TGT from AS-REQ
+    (0x00200000, "pre-authent"),
+    (0x00100000, "hw-authent"),
+    (0x00080000, "transited-policy-checked"),
+    (0x00040000, "ok-as-delegate"),
+    (0x00010000, "name-canonicalize"),
+)
+
+# What each SPN service class is, and what a service ticket for it is good for.
+# Keyed by the lowercased class (the part before '/' in the SPN). `label` is the
+# short phrase used in the access line; `use` is the plain-language "what to do
+# with it" shown on the ticket.
+_SERVICE_CLASS_INFO = {
+    "cifs": {
+        "label": "SMB file-share / remote access",
+        "use": "File shares and SMB-based remote execution: browse/read/write shares "
+               "and run commands over SMB (nxc smb --use-kcache, impacket psexec / smbexec).",
+    },
+    "host": {
+        "label": "host services (umbrella SPN)",
+        "use": "The HOST class is an alias covering many built-in services (service "
+               "control, scheduled tasks, remote registry). Typically used to create a "
+               "service or scheduled task for execution on the host.",
+    },
+    "ldap": {
+        "label": "LDAP directory access",
+        "use": "Query and modify the directory on a DC: enumerate users/groups/ACLs "
+               "(e.g. BloodHound), and LDAP writes behind RBCD or shadow-credential "
+               "setups. DCSync additionally needs replication rights on the account.",
+    },
+    "gc": {
+        "label": "Global Catalog (LDAP, port 3268)",
+        "use": "Forest-wide directory lookups — the Global Catalog form of LDAP.",
+    },
+    "http": {
+        "label": "HTTP services (WinRM / web)",
+        "use": "HTTP-based services: WinRM / PowerShell Remoting over HTTP, ADCS web "
+               "enrollment, and web apps that accept Kerberos.",
+    },
+    "wsman": {
+        "label": "WinRM remote management",
+        "use": "WinRM / PowerShell Remoting (evil-winrm -k, nxc winrm --use-kcache).",
+    },
+    "mssqlsvc": {
+        "label": "MSSQL service access",
+        "use": "Authenticate to SQL Server (impacket mssqlclient -k): query data, pivot "
+               "over linked servers, or xp_cmdshell where it is enabled.",
+    },
+    "dns": {
+        "label": "DNS service",
+        "use": "DNS server access and record management.",
+    },
+    "rpcss": {
+        "label": "RPC / DCOM",
+        "use": "RPC endpoint mapper and DCOM — used by WMI execution (impacket wmiexec) "
+               "and DCOM-based lateral movement.",
+    },
+    "termsrv": {
+        "label": "RDP / Terminal Services",
+        "use": "Remote Desktop access to the host.",
+    },
+}
+
+
+def _decode_ticket_flags(flags_hex: str | None) -> list[str]:
+    """Turn the filename's hex TicketFlags into a list of flag names."""
+    try:
+        val = int(flags_hex, 16)
+    except (TypeError, ValueError):
+        return []
+    return [name for bit, name in _TICKET_FLAGS if val & bit]
+
+
+def _parse_kirbi_name(filename: str) -> dict:
+    """Best-effort fields from a mimikatz `.kirbi` filename.
+
+    Tickets whose name carries no user@service part (e.g. `[0;3e7]-0-3-...kirbi`)
+    come back with a blank username; the row still stores the ticket and the
+    operator can fill in the rest.
+    """
+    stem = filename
+    if stem.lower().endswith(".kirbi"):
+        stem = stem[: -len(".kirbi")]
+    info = {
+        "luid": None, "flags": None, "username": "", "domain": None,
+        "service": None, "service_class": None, "is_tgt": False,
+    }
+    m = _KIRBI_NAME_RE.match(stem)
+    if not m:
+        return info
+    info["luid"] = m.group("luid")
+    info["flags"] = m.group("flags")
+    rest = m.group("rest")
+    if rest and "@" in rest:
+        user_part, svc_part = rest.split("@", 1)
+        info["username"] = user_part.strip()
+        # The SPN's class/instance separator is the first '-'; restore it to '/'.
+        info["service"] = svc_part.replace("-", "/", 1)
+        head, _, tail = svc_part.partition("-")
+        info["service_class"] = head
+        if head.lower() == "krbtgt":
+            info["is_tgt"] = True
+            # krbtgt/<REALM> — the realm doubles as the ticket's domain.
+            info["domain"] = tail or None
+    return info
+
+
+# The tool used to drive each service class once a ticket is loaded (Kerberos
+# auth), keyed by lowercased SPN class. `{h}` is filled with the target host.
+_SERVICE_USAGE_CMD = {
+    "cifs": "nxc smb {h} --use-kcache\nimpacket-psexec -k -no-pass {h}",
+    "host": "nxc smb {h} --use-kcache",
+    "ldap": "nxc ldap {h} --use-kcache",
+    "gc": "nxc ldap {h} --use-kcache",
+    "http": "nxc winrm {h} --use-kcache",
+    "wsman": "nxc winrm {h} --use-kcache\nevil-winrm -i {h} -r <realm>",
+    "mssqlsvc": "impacket-mssqlclient -k -no-pass {h}",
+    "rpcss": "impacket-wmiexec -k -no-pass {h}",
+    "termsrv": "# load the cache, then use an RDP client that supports Kerberos",
+}
+
+
+def _ticket_usage(ttype: str, service_class: str | None, target: str | None,
+                  principal: str, filename: str) -> list[dict]:
+    """Concrete, copy-pasteable steps to load and use this ticket.
+
+    Returns ordered {"label", "cmd"} blocks: how to load the .kirbi on Windows
+    (Rubeus) and on Linux (impacket ccache), then the command appropriate to this
+    ticket's type and service. Placeholders in <angle brackets> are filled in by
+    the operator. These are standard authentication invocations; nothing runs here.
+    """
+    steps = [
+        {
+            "label": "Windows (Rubeus): load the ticket into your current logon session",
+            "cmd": f'Rubeus.exe ptt /ticket:"{filename}"\nklist',
+        },
+        {
+            "label": "Linux (impacket): convert to a ccache and point KRB5CCNAME at it",
+            "cmd": f"impacket-ticketConverter '{filename}' ticket.ccache\n"
+                   "export KRB5CCNAME=$PWD/ticket.ccache",
+        },
+    ]
+    if ttype == "TGT":
+        realm = target or "<realm>"
+        who = principal if principal and principal != "(unknown)" else "<user>"
+        steps.append({
+            "label": "Then authenticate as this user, or request a service ticket for a target",
+            "cmd": ("nxc smb <target-fqdn> -k\n"
+                    f"impacket-getST -k -no-pass -spn cifs/<target-fqdn> {who}@{realm}"),
+        })
+    elif ttype == "TGS":
+        host = target or "<target>"
+        tmpl = _SERVICE_USAGE_CMD.get((service_class or "").lower(),
+                                      "nxc smb {h} --use-kcache")
+        steps.append({
+            "label": f"Then use the ticket against {host} (Kerberos auth, no password)",
+            "cmd": tmpl.format(h=host),
+        })
+    return steps
+
+
+def _analyze_ticket(filename: str) -> dict:
+    """Read a .kirbi filename into display facts: ticket type, what it reaches,
+    the session it came from, decoded flags, the techniques it is relevant to,
+    and concrete usage steps. Purely descriptive — it only interprets the
+    filename, nothing is run.
+    """
+    p = _parse_kirbi_name(filename)
+    user = p["username"] or "(unknown)"
+    is_machine = user.endswith("$")
+    flags = _decode_ticket_flags(p["flags"])
+    svc_class = (p["service_class"] or "").lower()
+    target = p["service"].split("/", 1)[1] if p["service"] and "/" in p["service"] else None
+
+    if p["is_tgt"]:
+        ttype = "TGT"
+    elif p["service"]:
+        ttype = "TGS"
+    else:
+        ttype = "unknown"
+
+    if ttype == "TGT":
+        role = "machine-account" if is_machine else "user"
+        service_use = None
+        type_name = "Ticket-Granting Ticket (TGT)"
+        type_desc = (
+            "A TGT is the KDC's proof of who the principal is. It is not tied to one "
+            "host: present it to the domain controller to request a service ticket for "
+            "any service the principal may use. Hold a user's TGT and you act as that "
+            "user across the whole domain."
+        )
+        access = (f"Ticket-granting ticket: {role} logon context for {user}. "
+                  "Authenticates as this principal and can request service tickets for it.")
+    elif ttype == "TGS":
+        info = _SERVICE_CLASS_INFO.get(svc_class)
+        reaches = info["label"] if info else f"the {p['service_class'] or 'target'} service"
+        service_use = info["use"] if info else "Authenticates to this service as the principal."
+        type_name = "Service Ticket (TGS)"
+        type_desc = (
+            "A TGS (service ticket) grants access to one specific service on one host — "
+            f"here, {p['service'] or 'the named service'}. It is presented straight to "
+            "that service and does not work anywhere else."
+        )
+        access = f"Service ticket: authenticates to {reaches} on {target or 'the target'} as {user}."
+    else:
+        service_use = None
+        type_name = "Unknown ticket"
+        type_desc = "The ticket type could not be read from the filename."
+        access = "Ticket type could not be read from the filename."
+
+    # Which logon session the ticket was exported from.
+    session_label = "user logon session"
+    if p["luid"]:
+        try:
+            session_label = _WELL_KNOWN_LUID.get(
+                int(p["luid"].split(";")[-1], 16), "user logon session"
+            )
+        except ValueError:
+            pass
+
+    # Techniques this ticket is relevant to — prerequisites only, as engagement
+    # notes. Nothing here is performed by the app.
+    techniques = [{
+        "name": "Pass-the-ticket",
+        "note": "usable directly: convert .kirbi to .ccache, export KRB5CCNAME, then nxc/impacket --use-kcache.",
+    }]
+    if ttype == "TGS":
+        techniques.append({
+            "name": "Silver ticket",
+            "note": f"forgeable offline for this SPN only if the {svc_class or 'service'} account key is separately recovered.",
+        })
+    if ttype == "TGT" and not is_machine:
+        techniques.append({
+            "name": "Golden ticket",
+            "note": "not derivable from this ticket — requires the krbtgt account key (e.g. DCSync as Domain Admin).",
+        })
+    if "ok-as-delegate" in flags or "forwarded" in flags:
+        techniques.append({
+            "name": "Delegation",
+            "note": "a delegation-related flag is set; check constrained/unconstrained delegation on this account.",
+        })
+
+    usage = _ticket_usage(ttype, p["service_class"], target, user, filename)
+
+    return {
+        "type": ttype, "type_name": type_name, "type_desc": type_desc,
+        "service": p["service"], "service_class": p["service_class"],
+        "service_use": service_use, "target": target,
+        "principal": user, "is_machine": is_machine, "session": session_label,
+        "flags": flags, "access": access, "techniques": techniques,
+        "usage": usage,
+    }
+
+
+def _host_name_set(host: Host) -> set[str]:
+    """Names this host answers to, lowercased: hostname, its short form, and IP."""
+    names: set[str] = set()
+    if host.hostname:
+        hn = host.hostname.lower()
+        names.add(hn)
+        names.add(hn.split(".", 1)[0])
+    if host.ip:
+        names.add(host.ip.lower())
+    return names
+
+
+def _ticket_valid_for_host(analysis: dict, host: Host) -> bool:
+    """Is this ticket valid against this host?
+
+    A service ticket (TGS) is valid for its one target host, matched on the SPN's
+    host part. A TGT is valid across its whole realm, so it attaches to every host
+    recorded in that domain.
+    """
+    ttype = analysis["type"]
+    target = (analysis.get("target") or "").lower()
+    if ttype == "TGS" and target:
+        names = _host_name_set(host)
+        return target in names or target.split(".", 1)[0] in names
+    if ttype == "TGT" and target and host.domain:
+        dom = host.domain.lower()
+        return dom == target or target.startswith(dom + ".") or target.split(".", 1)[0] == dom
+    return False
+
+
+def _tickets_for_host(session: Session, host: Host) -> list[dict]:
+    """Ticket credentials in the engagement that are valid against `host`.
+
+    Computed from the ticket's SPN/realm — no HostCredential links are created,
+    so the spray-coverage view is never told these were 'tried'.
+    """
+    tickets = session.exec(
+        select(Credential).where(
+            Credential.engagement_id == host.engagement_id,
+            Credential.ticket_filename.is_not(None),
+        )
+    ).all()
+    rows = [
+        {"c": c, "analysis": a}
+        for c in tickets
+        if _ticket_valid_for_host((a := _analyze_ticket(c.ticket_filename)), host)
+    ]
+    # Broadest first (TGT), then by principal.
+    rows.sort(key=lambda r: (r["analysis"]["type"] != "TGT", r["analysis"]["principal"]))
+    return rows
+
+
 @app.get("/credentials", response_class=HTMLResponse)
 def credentials_page(request: Request, session: Session = Depends(get_session)):
     active = _active_engagement(request, session)
@@ -808,7 +1165,9 @@ def credentials_page(request: Request, session: Session = Depends(get_session)):
             protos = sorted({hc.proto for hc in c.host_credentials if hc.proto})
             rows.append(
                 {"c": c, "secret": secret, "cracked": cracked,
-                 "protos": ", ".join(protos) or "—"}
+                 "protos": ", ".join(protos) or "—",
+                 "is_ticket": bool(c.ticket_filename),
+                 "analysis": _analyze_ticket(c.ticket_filename) if c.ticket_filename else None}
             )
     return templates.TemplateResponse(
         request,
@@ -843,6 +1202,80 @@ def add_credential(
         )
         session.commit()
     return RedirectResponse("/credentials", status_code=303)
+
+
+@app.post("/credentials/tickets")
+async def upload_tickets(
+    request: Request,
+    files: list[UploadFile] = File(...),
+    session: Session = Depends(get_session),
+):
+    """Store mimikatz `.kirbi` ticket exports as Kerberos credentials.
+
+    Each ticket's raw bytes are base64-encoded and encrypted into the usual
+    secret field, so it re-downloads byte-for-byte for use with Rubeus /
+    impacket. The filename supplies the username, service and TGT-vs-service
+    distinction. Re-uploading the same filename is ignored, so pointing this at
+    a whole export folder twice is harmless.
+    """
+    active = _active_engagement(request, session)
+    if active:
+        existing = {
+            c.ticket_filename
+            for c in session.exec(
+                select(Credential).where(
+                    Credential.engagement_id == active.id,
+                    Credential.ticket_filename.is_not(None),
+                )
+            ).all()
+        }
+        for f in files:
+            name = (f.filename or "").strip()
+            if not name or not name.lower().endswith(".kirbi") or name in existing:
+                continue
+            data = await f.read()
+            if not data:
+                continue
+            info = _parse_kirbi_name(name)
+            kind = "TGT" if info["is_tgt"] else "service ticket"
+            svc = info["service"]
+            note = f"mimikatz {kind}" + (f" · {svc}" if svc else "")
+            session.add(
+                Credential(
+                    engagement_id=active.id,
+                    domain=info["domain"],
+                    username=info["username"] or "(unknown)",
+                    secret_encrypted=encrypt_secret(base64.b64encode(data).decode()),
+                    secret_type=SecretType.kerberos,
+                    source=CredentialSource.dump,
+                    ticket_filename=name,
+                    notes=note,
+                )
+            )
+            existing.add(name)
+        session.commit()
+    return RedirectResponse("/credentials", status_code=303)
+
+
+@app.get("/credentials/{cred_id}/ticket")
+def download_ticket(cred_id: int, session: Session = Depends(get_session)):
+    """Return the stored `.kirbi` ticket, decoded back to its original bytes."""
+    cred = session.get(Credential, cred_id)
+    if not cred or not cred.ticket_filename:
+        return RedirectResponse("/credentials", status_code=303)
+    try:
+        # decrypt_secret raises ValueError on a bad key; b64decode raises
+        # binascii.Error (a ValueError subclass) on a non-base64 payload.
+        data = base64.b64decode(decrypt_secret(cred.secret_encrypted), validate=True)
+    except ValueError:
+        return RedirectResponse("/credentials", status_code=303)
+    return Response(
+        content=data,
+        media_type="application/octet-stream",
+        headers={
+            "Content-Disposition": f'attachment; filename="{cred.ticket_filename}"'
+        },
+    )
 
 
 @app.post("/credentials/{cred_id}/edit")
@@ -963,7 +1396,20 @@ def topology_data(request: Request, session: Session = Depends(get_session)):
     active = _active_engagement(request, session)
     if not active:
         return JSONResponse({"elements": [], "max_depth": 0})
-    return JSONResponse(graph_payload(build_topology(session, active.id)))
+    topo = build_topology(session, active.id)
+    # Count the Kerberos tickets valid against each mapped host (analysed once).
+    tickets = session.exec(
+        select(Credential).where(
+            Credential.engagement_id == active.id,
+            Credential.ticket_filename.is_not(None),
+        )
+    ).all()
+    analyses = [_analyze_ticket(t.ticket_filename) for t in tickets]
+    ticket_counts = {
+        hid: sum(1 for a in analyses if _ticket_valid_for_host(a, node.host))
+        for hid, node in topo.nodes.items()
+    }
+    return JSONResponse(graph_payload(topo, ticket_counts))
 
 
 @app.post("/credentials/{cred_id}/validate")
@@ -974,6 +1420,489 @@ def toggle_validated(cred_id: int, session: Session = Depends(get_session)):
         session.add(cred)
         session.commit()
     return RedirectResponse("/credentials", status_code=303)
+
+
+# --------------------------------------------------------------------------- #
+# Domain users (an inventory of accounts enumerated during the engagement)
+# --------------------------------------------------------------------------- #
+def _norm_domain(domain: str | None) -> str:
+    """Reduce a domain to a comparable key: its first label, lowercased.
+
+    Credentials and enumerated users can spell the same domain as an FQDN
+    (``oscp.exam``) or NetBIOS name (``OSCP``); both collapse to ``oscp``. A
+    local account (no domain) collapses to ``""`` and so only matches another
+    account with no domain — a local ``Administrator`` credential is not treated
+    as proof of the *domain* ``Administrator``.
+    """
+    return (domain or "").split(".", 1)[0].strip().lower()
+
+
+# Groups that confer real power, highlighted on the account's row. Matched by
+# keyword so localized/renamed variants ("… Admins", "… Operators") still catch.
+_PRIV_GROUP_KEYWORDS = ("admin", "operator")
+_PRIV_GROUP_NAMES = {
+    "domain admins", "enterprise admins", "schema admins", "administrators",
+    "group policy creator owners", "cert publishers", "dnsadmins",
+    "distributed com users", "remote desktop users", "remote management users",
+    "enterprise key admins", "key admins",
+}
+
+
+def _is_priv_group(name: str) -> bool:
+    low = name.lower()
+    return low in _PRIV_GROUP_NAMES or any(k in low for k in _PRIV_GROUP_KEYWORDS)
+
+
+# LDAP attributes that express write/control rights the authenticating account
+# holds over the queried object — the "write permissions" surfaced on the row.
+_WRITE_ATTRS = {
+    "allowedattributeseffective",
+    "allowedchildclasseseffective",
+    "sdrightseffective",
+    "msds-allowedtoactonbehalfofotheridentity",
+    "msds-allowedtodelegateto",
+}
+
+
+def _split_ldap_attrs(user) -> tuple[list, list]:
+    """Return (write_perms, other_attrs) from a user's stored --query attributes."""
+    if not user.ldap_attrs:
+        return [], []
+    try:
+        attrs = json.loads(user.ldap_attrs)
+    except ValueError:
+        return [], []
+    write_perms, other = [], []
+    for name, values in attrs.items():
+        if not values:
+            continue
+        entry = {"attr": name, "vals": values}
+        (write_perms if name.lower() in _WRITE_ATTRS else other).append(entry)
+    return write_perms, other
+
+
+def _group_map(session: Session, engagement_id: int) -> dict:
+    """Map (normalized-domain, member-lower) -> sorted list of group dicts."""
+    edges = session.exec(
+        select(GroupMembership).where(GroupMembership.engagement_id == engagement_id)
+    ).all()
+    by_member: dict[tuple[str, str], dict] = {}
+    for e in edges:
+        key = (_norm_domain(e.domain), e.member.lower())
+        by_member.setdefault(key, {})[e.group_name.lower()] = e.group_name
+    result = {}
+    for key, names in by_member.items():
+        result[key] = [
+            {"name": n, "priv": _is_priv_group(n)}
+            for n in sorted(names.values(), key=lambda s: (not _is_priv_group(s), s.lower()))
+        ]
+    return result
+
+
+def _domain_user_rows(session: Session, engagement_id: int) -> list[dict]:
+    """Domain users for an engagement, each flagged with whether we hold a
+    credential for that same account — matched on (domain, username),
+    case-insensitively and NetBIOS/FQDN-insensitively — and whether any such
+    credential is validated. Matching on the username alone would mark every
+    ``Administrator`` as owned the moment any one host's local admin was
+    captured, which is wrong."""
+    users = session.exec(
+        select(DomainUser)
+        .where(DomainUser.engagement_id == engagement_id)
+        .order_by(DomainUser.domain, DomainUser.username)
+    ).all()
+    creds = session.exec(
+        select(Credential).where(Credential.engagement_id == engagement_id)
+    ).all()
+    cred_any = {(_norm_domain(c.domain), c.username.lower()) for c in creds}
+    cred_valid = {
+        (_norm_domain(c.domain), c.username.lower()) for c in creds if c.validated
+    }
+
+    def _dec(ciphertext):
+        if not ciphertext:
+            return ""
+        try:
+            return decrypt_secret(ciphertext)
+        except ValueError:
+            return "<decrypt error>"
+
+    groups = _group_map(session, engagement_id)
+    rows = []
+    for u in users:
+        key = (_norm_domain(u.domain), u.username.lower())
+        write_perms, other_attrs = _split_ldap_attrs(u)
+        rows.append(
+            {
+                "u": u,
+                "have_cred": key in cred_any,
+                "cred_validated": key in cred_valid,
+                "kerberoast": _dec(u.kerberoast_encrypted),
+                "asrep": _dec(u.asrep_encrypted),
+                "groups": groups.get(key, []),
+                "write_perms": write_perms,
+                "other_attrs": other_attrs,
+            }
+        )
+    return rows
+
+
+def _render_domain_users(request: Request, session: Session, status_code: int = 200, **extra):
+    active = _active_engagement(request, session)
+    rows = _domain_user_rows(session, active.id) if active else []
+    no_domain_count = sum(1 for r in rows if not r["u"].domain)
+    kerberoast_count = sum(1 for r in rows if r["kerberoast"])
+    asrep_count = sum(1 for r in rows if r["asrep"])
+    return templates.TemplateResponse(
+        request,
+        "domain_users.html",
+        _ctx(
+            request,
+            session,
+            rows=rows,
+            no_domain_count=no_domain_count,
+            kerberoast_count=kerberoast_count,
+            asrep_count=asrep_count,
+            **extra,
+        ),
+        status_code=status_code,
+        # The "Credential" column is derived live from the engagement's
+        # credentials, so the page must never be served from the browser cache:
+        # otherwise deleting a credential elsewhere would leave a stale badge
+        # here until a hard refresh. no-store also keeps it out of the back/
+        # forward cache, so navigating back re-fetches the current state.
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/domain-users", response_class=HTMLResponse)
+def domain_users_page(request: Request, session: Session = Depends(get_session)):
+    notice = None
+    q = request.query_params
+    if "parsed" in q:
+        notice = (
+            f"Imported {q.get('parsed', '0')} user(s): "
+            f"{q.get('added', '0')} new, {q.get('updated', '0')} updated."
+        )
+    elif "roasted" in q:
+        notice = (
+            f"Loaded {q.get('roasted', '0')} roast hash(es): "
+            f"{q.get('matched', '0')} matched an existing account, "
+            f"{q.get('added', '0')} added."
+        )
+    elif "grouped" in q and "queried" not in q:
+        notice = (
+            f"Added {q.get('grouped', '0')} group membership(s) "
+            f"across {q.get('groups', '0')} group(s) for "
+            f"{q.get('members', '0')} member(s)."
+        )
+    elif "queried" in q:
+        notice = (
+            f"Imported --query results for {q.get('queried', '0')} object(s): "
+            f"{q.get('grouped', '0')} group membership(s), "
+            f"{q.get('attrs', '0')} account(s) with attributes."
+        )
+    return _render_domain_users(request, session, notice=notice)
+
+
+@app.post("/domain-users/upload")
+async def upload_domain_users(
+    request: Request,
+    files: list[UploadFile] = File(...),
+    domain: str = Form(""),
+    session: Session = Depends(get_session),
+):
+    """Import one or more NetExec user listings into the DomainUser inventory.
+
+    An optional `domain` is applied to any account the export didn't name one
+    for, so a plain user list can be filed under the right domain on upload.
+    """
+    active = _active_engagement(request, session)
+    default_domain = domain.strip() or None
+    added = updated = parsed = 0
+    errors: list[str] = []
+    if active:
+        for f in files:
+            if not f.filename:
+                continue
+            try:
+                raw = (await f.read()).decode("utf-8", errors="replace")
+                c, u, p = import_nxc_users(session, active.id, raw, f.filename, default_domain)
+                added += c
+                updated += u
+                parsed += p
+            except Exception as exc:  # noqa: BLE001 - surface parse errors in the UI
+                session.rollback()
+                errors.append(f"{f.filename}: {exc}")
+
+    if errors:
+        notice = f"Imported {parsed} user(s): {added} new, {updated} updated."
+        return _render_domain_users(
+            request,
+            session,
+            notice=notice if parsed else None,
+            error="Some files failed to import — " + "; ".join(errors),
+            status_code=422,
+        )
+    return RedirectResponse(
+        f"/domain-users?parsed={parsed}&added={added}&updated={updated}",
+        status_code=303,
+    )
+
+
+@app.post("/domain-users/roast")
+async def upload_roast(
+    request: Request,
+    files: list[UploadFile] = File(...),
+    domain: str = Form(""),
+    session: Session = Depends(get_session),
+):
+    """Attach Kerberoast / AS-REP hashes to the matching enumerated accounts."""
+    active = _active_engagement(request, session)
+    default_domain = domain.strip() or None
+    matched = created = parsed = 0
+    errors: list[str] = []
+    if active:
+        for f in files:
+            if not f.filename:
+                continue
+            try:
+                raw = (await f.read()).decode("utf-8", errors="replace")
+                m, c, p = import_roast(session, active.id, raw, f.filename, default_domain)
+                matched += m
+                created += c
+                parsed += p
+            except Exception as exc:  # noqa: BLE001 - surface parse errors in the UI
+                session.rollback()
+                errors.append(f"{f.filename}: {exc}")
+
+    if errors:
+        notice = (
+            f"Matched {parsed} hash(es) to {matched} existing "
+            f"and {created} new account(s)."
+        )
+        return _render_domain_users(
+            request,
+            session,
+            notice=notice if parsed else None,
+            error="Some files failed to import — " + "; ".join(errors),
+            status_code=422,
+        )
+    return RedirectResponse(
+        f"/domain-users?roasted={parsed}&matched={matched}&added={created}",
+        status_code=303,
+    )
+
+
+@app.post("/domain-users/groups")
+async def upload_groups(
+    request: Request,
+    files: list[UploadFile] = File(...),
+    domain: str = Form(""),
+    group: str = Form(""),
+    session: Session = Depends(get_session),
+):
+    """Store LDAP group-membership edges and tie them to the enumerated users.
+
+    Takes ``-M groupmembership`` output directly; for a ``--groups "<group>"``
+    member list (whose output omits the group name) fill in the Group field.
+    """
+    active = _active_engagement(request, session)
+    default_domain = domain.strip() or None
+    group_hint = group.strip() or None
+    added = groups = members = 0
+    errors: list[str] = []
+    if active:
+        for f in files:
+            if not f.filename:
+                continue
+            try:
+                raw = (await f.read()).decode("utf-8", errors="replace")
+                a, g, m = import_groups(
+                    session, active.id, raw, f.filename, default_domain, group_hint
+                )
+                added += a
+                groups += g
+                members += m
+            except Exception as exc:  # noqa: BLE001 - surface parse errors in the UI
+                session.rollback()
+                errors.append(f"{f.filename}: {exc}")
+
+    if errors:
+        notice = f"Added {added} membership(s) across {groups} group(s)."
+        return _render_domain_users(
+            request,
+            session,
+            notice=notice if added else None,
+            error="Some files failed to import — " + "; ".join(errors),
+            status_code=422,
+        )
+    return RedirectResponse(
+        f"/domain-users?grouped={added}&groups={groups}&members={members}",
+        status_code=303,
+    )
+
+
+@app.post("/domain-users/query")
+async def upload_ldap_query(
+    request: Request,
+    files: list[UploadFile] = File(...),
+    domain: str = Form(""),
+    session: Session = Depends(get_session),
+):
+    """Import NetExec --query output: groups (memberOf) and write permissions."""
+    active = _active_engagement(request, session)
+    default_domain = domain.strip() or None
+    matched = created = grouped = attrs = 0
+    errors: list[str] = []
+    if active:
+        for f in files:
+            if not f.filename:
+                continue
+            try:
+                raw = (await f.read()).decode("utf-8", errors="replace")
+                m, c, g, a = import_ldap_query(session, active.id, raw, f.filename, default_domain)
+                matched += m
+                created += c
+                grouped += g
+                attrs += a
+            except Exception as exc:  # noqa: BLE001 - surface parse errors in the UI
+                session.rollback()
+                errors.append(f"{f.filename}: {exc}")
+
+    if errors:
+        notice = f"Imported --query results for {matched + created} object(s)."
+        return _render_domain_users(
+            request,
+            session,
+            notice=notice if (matched or created) else None,
+            error="Some files failed to import — " + "; ".join(errors),
+            status_code=422,
+        )
+    return RedirectResponse(
+        f"/domain-users?queried={matched + created}&grouped={grouped}&attrs={attrs}",
+        status_code=303,
+    )
+
+
+@app.get("/domain-users/roast/{kind}")
+def download_roast(kind: str, request: Request, session: Session = Depends(get_session)):
+    """Download all Kerberoast or AS-REP hashes as a hashcat-ready file."""
+    active = _active_engagement(request, session)
+    if not active or kind not in ("kerberoast", "asrep"):
+        return RedirectResponse("/domain-users", status_code=303)
+    column = DomainUser.kerberoast_encrypted if kind == "kerberoast" else DomainUser.asrep_encrypted
+    users = session.exec(
+        select(DomainUser).where(
+            DomainUser.engagement_id == active.id, column.is_not(None)
+        )
+    ).all()
+    lines = []
+    for u in users:
+        ciphertext = u.kerberoast_encrypted if kind == "kerberoast" else u.asrep_encrypted
+        try:
+            lines.append(decrypt_secret(ciphertext))
+        except ValueError:
+            continue
+    body = "\n".join(lines) + ("\n" if lines else "")
+    mode = "13100" if kind == "kerberoast" else "18200"
+    return Response(
+        content=body,
+        media_type="text/plain",
+        headers={
+            "Content-Disposition": f'attachment; filename="{kind}_hashes_m{mode}.txt"'
+        },
+    )
+
+
+@app.post("/domain-users")
+def add_domain_user(
+    request: Request,
+    username: str = Form(...),
+    domain: str = Form(""),
+    rid: str = Form(""),
+    description: str = Form(""),
+    notes: str = Form(""),
+    session: Session = Depends(get_session),
+):
+    active = _active_engagement(request, session)
+    if active and username.strip():
+        session.add(
+            DomainUser(
+                engagement_id=active.id,
+                domain=domain.strip() or None,
+                username=username.strip(),
+                rid=int(rid) if rid.strip().isdigit() else None,
+                description=description.strip() or None,
+                notes=notes.strip() or None,
+                source="manual",
+            )
+        )
+        session.commit()
+    return RedirectResponse("/domain-users", status_code=303)
+
+
+@app.post("/domain-users/{user_id}/edit")
+def edit_domain_user(
+    user_id: int,
+    username: str = Form(...),
+    domain: str = Form(""),
+    rid: str = Form(""),
+    description: str = Form(""),
+    notes: str = Form(""),
+    session: Session = Depends(get_session),
+):
+    user = session.get(DomainUser, user_id)
+    if user and username.strip():
+        user.username = username.strip()
+        user.domain = domain.strip() or None
+        user.rid = int(rid) if rid.strip().isdigit() else None
+        user.description = description.strip() or None
+        user.notes = notes.strip() or None
+        session.add(user)
+        session.commit()
+    return RedirectResponse("/domain-users", status_code=303)
+
+
+@app.post("/domain-users/{user_id}/delete")
+def delete_domain_user(user_id: int, session: Session = Depends(get_session)):
+    user = session.get(DomainUser, user_id)
+    if user:
+        session.delete(user)
+        session.commit()
+    return RedirectResponse("/domain-users", status_code=303)
+
+
+@app.post("/domain-users/clear")
+def clear_domain_users(request: Request, session: Session = Depends(get_session)):
+    """Drop every enumerated user in the active engagement (e.g. a bad import)."""
+    active = _active_engagement(request, session)
+    if active:
+        for user in session.exec(
+            select(DomainUser).where(DomainUser.engagement_id == active.id)
+        ).all():
+            session.delete(user)
+        session.commit()
+    return RedirectResponse("/domain-users", status_code=303)
+
+
+@app.post("/domain-users/delete-no-domain")
+def delete_domain_users_no_domain(
+    request: Request, session: Session = Depends(get_session)
+):
+    """Drop the users with no domain set — a quick undo for an import that was
+    missing one before the domain could be entered on upload."""
+    active = _active_engagement(request, session)
+    if active:
+        for user in session.exec(
+            select(DomainUser).where(
+                DomainUser.engagement_id == active.id,
+                (DomainUser.domain.is_(None)) | (DomainUser.domain == ""),
+            )
+        ).all():
+            session.delete(user)
+        session.commit()
+    return RedirectResponse("/domain-users", status_code=303)
 
 
 # --------------------------------------------------------------------------- #
@@ -1198,4 +2127,27 @@ def update_scan_vantage(
         e.via_host_id = new_vantage
         session.add(e)
     session.commit()
+    return RedirectResponse("/scans", status_code=303)
+
+
+@app.post("/scans/{scan_id}/delete")
+def delete_scan(scan_id: int, session: Session = Depends(get_session)):
+    """Remove an import record: the raw upload, its summary, and its vantage.
+
+    Hosts, ports, and credentials the scan merged in are shared with every other
+    import that touched the same IPs, so they are kept. The reach edges it
+    recorded are kept too (the hosts still exist, and the edges may have been
+    edited by hand since); they just lose their link to this import. Unwanted
+    paths can be removed one at a time from the host page.
+    """
+    scan = session.get(ScanImport, scan_id)
+    if scan:
+        edges = session.exec(
+            select(Reachability).where(Reachability.discovered_by_scan_id == scan_id)
+        ).all()
+        for e in edges:
+            e.discovered_by_scan_id = None
+            session.add(e)
+        session.delete(scan)
+        session.commit()
     return RedirectResponse("/scans", status_code=303)
