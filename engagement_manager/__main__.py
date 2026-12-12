@@ -5,6 +5,7 @@
     engagement-manager engagements     list engagements
     engagement-manager import nmap FILE  --engagement NAME
     engagement-manager import nxc  FILE  --engagement NAME
+    engagement-manager import mimikatz FILE --engagement NAME [--from HOST]   (HOST = box it was dumped on)
     engagement-manager where           print data directory and db path
 
 All data lives in a local SQLite file; nothing is sent anywhere.
@@ -18,7 +19,7 @@ from sqlmodel import Session, select
 
 from .config import get_config
 from .database import engine, init_db
-from .ingest import import_nmap, import_nxc
+from .ingest import import_mimikatz, import_nmap, import_nxc
 from .models import Engagement, Host
 
 
@@ -62,7 +63,7 @@ def cmd_import(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 1
-        importer = import_nmap if args.tool == "nmap" else import_nxc
+        importer = {"nmap": import_nmap, "nxc": import_nxc, "mimikatz": import_mimikatz}[args.tool]
         record = importer(session, eng.id, raw, args.file, vantage_id)
         via = f" (via host {vantage_id})" if vantage_id else ""
         print(f"[{args.tool}] engagement '{eng.name}'{via}: {record.summary}")
@@ -113,8 +114,8 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--no-open", dest="open", action="store_false", help="do not open a browser")
     serve.set_defaults(func=cmd_serve, open=True)
 
-    imp = sub.add_parser("import", help="import an nmap XML or nxc output file")
-    imp.add_argument("tool", choices=["nmap", "nxc"])
+    imp = sub.add_parser("import", help="import an nmap XML, nxc or mimikatz output file")
+    imp.add_argument("tool", choices=["nmap", "nxc", "mimikatz"])
     imp.add_argument("file")
     imp.add_argument("-e", "--engagement", required=True, help="engagement name (created if new)")
     imp.add_argument(

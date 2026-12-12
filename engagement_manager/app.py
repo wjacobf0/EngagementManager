@@ -22,6 +22,7 @@ from .database import get_session, init_db
 from .ingest import (
     import_groups,
     import_ldap_query,
+    import_mimikatz,
     import_nmap,
     import_nxc,
     import_nxc_users,
@@ -2052,10 +2053,12 @@ async def upload_scan(
 ):
     active = _active_engagement(request, session)
     errors: list[str] = []
-    if active and tool in ("nmap", "nxc"):
+    importers = {"nmap": import_nmap, "nxc": import_nxc, "mimikatz": import_mimikatz}
+    if active and tool in importers:
         eng_id = active.id
+        # For mimikatz this is the host the dump was taken on, not a pivot.
         vantage_id = int(vantage) if vantage.strip().isdigit() else None
-        importer = import_nmap if tool == "nmap" else import_nxc
+        importer = importers[tool]
         # Import each file on its own so one bad scan doesn't abort the batch.
         for f in files:
             if not f.filename:

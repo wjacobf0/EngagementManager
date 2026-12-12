@@ -6,9 +6,10 @@ parsing and merge behaviour stays identical regardless of entry point.
 import json
 from datetime import datetime, timezone
 
+from sqlalchemy import func
 from sqlmodel import Session, select
 
-from .crypto import encrypt_secret
+from .crypto import decrypt_secret, encrypt_secret
 from .models import (
     AccessLevel,
     Credential,
@@ -24,6 +25,7 @@ from .models import (
     SecretType,
     Service,
 )
+from .parsers.mimikatz import EMPTY_NT, parse_mimikatz
 from .parsers.nmap import parse_nmap_xml
 from .parsers.nxc import parse_nxc_output
 from .parsers.nxc_users import parse_nxc_users
@@ -267,6 +269,113 @@ def import_nxc(
     session.flush()
     for host_id in touched:
         _record_reach(session, engagement_id, host_id, vantage_host_id, record.id)
+    session.commit()
+    session.refresh(record)
+    return record
+
+
+def import_mimikatz(
+    session: Session,
+    engagement_id: int,
+    raw: str,
+    filename: str | None = None,
+    source_host_id: int | None = None,
+) -> ScanImport:
+    """Store hashes and passwords from mimikatz output as credentials.
+
+    `source_host_id` is the box the dump was taken on. It is recorded on the
+    import and named in each credential's notes; it is not a pivot, so no
+    reach edge is added. Accounts merge on username + domain (case-insensitive):
+    a known account gains a missing cracked password, and a different hash is
+    noted rather than overwriting what is already stored.
+    """
+    dump = parse_mimikatz(raw)
+    host = session.get(Host, source_host_id) if source_host_id else None
+    if host is not None and host.engagement_id != engagement_id:
+        host = None
+    if host is not None:
+        # The dump names the box and its AD domain; fill them in if unknown.
+        if dump.computer and not host.hostname:
+            host.hostname = dump.computer
+        if dump.domain_fqdn and not host.domain:
+            host.domain = dump.domain_fqdn
+        session.add(host)
+    where = f" on {host.hostname or host.ip}" if host else (f" on {dump.computer}" if dump.computer else "")
+
+    added = updated = known = 0
+    for pc in dump.creds:
+        secret = pc.nt_hash or pc.password
+        if not secret:
+            continue
+        cracked = pc.password if pc.nt_hash else None
+        notes = [f"mimikatz {pc.source}{where}"]
+        if pc.machine_account:
+            notes.append("machine account")
+        if pc.nt_hash == EMPTY_NT:
+            notes.append("NT hash of an empty password")
+        if pc.previous_nt:
+            notes.append("previous NT hashes: " + ", ".join(pc.previous_nt))
+
+        stmt = select(Credential).where(
+            Credential.engagement_id == engagement_id,
+            func.lower(Credential.username) == pc.username.lower(),
+        )
+        stmt = stmt.where(
+            func.lower(Credential.domain) == pc.domain.lower() if pc.domain else Credential.domain.is_(None)
+        )
+        cred = next((c for c in session.exec(stmt).all() if not c.ticket_filename), None)
+
+        if cred is None:
+            session.add(Credential(
+                engagement_id=engagement_id,
+                domain=pc.domain,
+                username=pc.username,
+                secret_encrypted=encrypt_secret(secret),
+                cracked_encrypted=encrypt_secret(cracked) if cracked else None,
+                secret_type=SecretType.nt_hash if pc.nt_hash else SecretType.password,
+                source=CredentialSource.dump,
+                notes="; ".join(notes),
+            ))
+            added += 1
+            continue
+
+        try:
+            stored = decrypt_secret(cred.secret_encrypted)
+        except ValueError:
+            stored = None
+        changed = False
+        if cracked and not cred.cracked_encrypted and stored and stored.lower() == (pc.nt_hash or "").lower():
+            cred.cracked_encrypted = encrypt_secret(cracked)
+            changed = True
+        if stored is None or stored.lower() not in {s.lower() for s in (pc.nt_hash, pc.password) if s}:
+            # Different secret (password changed, or the stored one is a
+            # password and this is its hash): keep both, don't overwrite.
+            extra = f"mimikatz{where}: {'NT hash ' + pc.nt_hash if pc.nt_hash else 'password ' + pc.password}"
+            if extra not in (cred.notes or ""):
+                cred.notes = f"{cred.notes}; {extra}" if cred.notes else extra
+                changed = True
+        if changed:
+            session.add(cred)
+            updated += 1
+        else:
+            known += 1
+
+    cmds = ", ".join(c for c in dict.fromkeys(dump.commands) if c != "exit") or "mimikatz"
+    summary = (
+        f"Parsed {len(dump.creds)} account(s) from {cmds}{where}: "
+        f"{added} new credential(s), {updated} updated, {known} already known."
+    )
+    record = ScanImport(
+        engagement_id=engagement_id,
+        tool="mimikatz",
+        vantage_host_id=host.id if host else None,
+        filename=filename,
+        raw=raw,
+        summary=summary,
+        hosts_created=0,
+        hosts_updated=1 if host else 0,
+    )
+    session.add(record)
     session.commit()
     session.refresh(record)
     return record
