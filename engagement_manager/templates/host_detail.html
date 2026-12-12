@@ -318,6 +318,35 @@
         </td>
       </tr>
       {% endfor %}
+      {% for g in exploit_checks(s.port, s.protocol, s.service_name, s.product, s.version, s.banner, host.ip) %}
+      <tr class="exploit-row">
+        <td></td>
+        <td colspan="6">
+          <details class="exploits checks">
+            <summary>
+              <span class="badge check">{{ g.checks|length }} to check</span>
+              <b>{{ g.label }}</b>
+              <span class="muted small" title="The scan doesn't show a version or OS build, so these can't be confirmed or ruled out yet.">· not confirmed, needs more scan info</span>
+              {% for c in g.identify %}<code class="cmd">{{ g.fill(c) }}</code>{% endfor %}
+            </summary>
+            <ul class="exploit-list">
+              {% for c in g.checks %}
+              <li>
+                <span class="badge sev-{{ c.severity }}">{{ c.kind }}</span>
+                {% if c.cve %}<a href="{{ c.nvd_url }}" target="_blank" rel="noopener noreferrer" class="mono">{{ c.cve }}</a>{% endif %}
+                {{ c.title }}
+                <div class="muted small">Needs: {{ c.needs }}</div>
+                <div class="exploit-cmds">
+                  {% for cmd in c.commands %}<code class="cmd">{{ g.fill(cmd) }}</code>{% endfor %}
+                  {% if c.msf %}<code class="cmd">use {{ c.msf }}</code>{% endif %}
+                </div>
+              </li>
+              {% endfor %}
+            </ul>
+          </details>
+        </td>
+      </tr>
+      {% endfor %}
       {% else %}
       <tr><td colspan="7" class="muted">No open ports recorded. Use “+ Add port” or import an nmap scan.</td></tr>
       {% endfor %}

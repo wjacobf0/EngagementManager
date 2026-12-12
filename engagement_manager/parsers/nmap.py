@@ -3,9 +3,40 @@
 Uses defusedxml to parse untrusted scan files safely (XXE / entity-expansion
 protection), since uploads are attacker-adjacent data.
 """
+import re
 from dataclasses import dataclass, field
 
 from defusedxml import ElementTree as ET
+
+# One probe response inside a servicefp: %r(NULL,14,"system\x20windows\x206\.2\n\n")
+_FP_RESPONSE = re.compile(r'%r\(([\w-]+),[0-9A-Fa-f]+,"((?:[^"\\]|\\.)*)"\)')
+_FP_ESCAPE = re.compile(r"\\x([0-9A-Fa-f]{2})|\\(.)", re.S)
+_FP_CHARS = {"n": "\n", "r": "\r", "t": "\t", "0": "\0"}
+
+
+def fingerprint_banner(servicefp: str | None, limit: int = 120) -> str | None:
+    """What an unrecognised service said back, from nmap's servicefp.
+
+    Prefers the reply to the NULL probe (the greeting the service sends on
+    connect), then any other probe. Returns printable text, or None when the
+    service only sent whitespace or binary.
+    """
+    if not servicefp:
+        return None
+    responses = dict(_FP_RESPONSE.findall(servicefp))
+    raw = responses.get("NULL") or responses.get("GenericLines") or next(iter(responses.values()), "")
+
+    def unescape(m: re.Match) -> str:
+        if m.group(1):
+            return chr(int(m.group(1), 16))
+        return _FP_CHARS.get(m.group(2), m.group(2))
+
+    text = _FP_ESCAPE.sub(unescape, raw)
+    text = "".join(c if c.isprintable() else " " for c in text)
+    text = " ".join(text.split())
+    if not text:
+        return None
+    return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
 @dataclass
@@ -90,6 +121,11 @@ def parse_nmap_xml(xml_text: str) -> list[ParsedHost]:
                     ]
                     svc.version = svc_el.get("version")
                     svc.banner = " ".join(b for b in version_bits if b) or None
+                    if not svc.product:
+                        # nmap couldn't name it; keep what the service said instead.
+                        greeting = fingerprint_banner(svc_el.get("servicefp"))
+                        if greeting:
+                            svc.banner = f'responds "{greeting}"'
                 parsed.services.append(svc)
 
         hosts.append(parsed)

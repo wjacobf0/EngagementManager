@@ -16,7 +16,7 @@ from fastapi.templating import Jinja2Templates
 from sqlmodel import Session, select
 
 from .crypto import decrypt_secret, encrypt_secret
-from .known_exploits import known_exploits
+from .known_exploits import exploit_checks, known_exploits
 from .known_ports import known_apps
 from .database import get_session, init_db
 from .ingest import (
@@ -54,6 +54,7 @@ BASE_DIR = Path(__file__).parent
 templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 templates.env.globals["known_apps"] = known_apps
 templates.env.globals["known_exploits"] = known_exploits
+templates.env.globals["exploit_checks"] = exploit_checks
 
 app = FastAPI(title="Engagement Manager")
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")

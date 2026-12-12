@@ -118,9 +118,15 @@ def import_nmap(
             host.status = HostStatus(ph.status)
         host.last_seen = datetime.now(timezone.utc)
 
-        existing = {(s.port, s.protocol) for s in host.services}
+        existing = {(s.port, s.protocol): s for s in host.services}
         for svc in ph.services:
-            if (svc.port, svc.protocol) in existing:
+            known = existing.get((svc.port, svc.protocol))
+            if known is not None:
+                # Fill blanks from a later or deeper scan; never overwrite
+                # values the user edited or an earlier scan already found.
+                for attr in ("service_name", "product", "version", "banner"):
+                    if not getattr(known, attr) and getattr(svc, attr):
+                        setattr(known, attr, getattr(svc, attr))
                 continue
             session.add(
                 Service(
