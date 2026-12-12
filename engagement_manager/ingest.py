@@ -3,6 +3,7 @@
 Both the browser upload and `engagement-manager import ...` call these, so
 parsing and merge behaviour stays identical regardless of entry point.
 """
+import ipaddress
 import json
 from datetime import datetime, timezone
 
@@ -19,6 +20,7 @@ from .models import (
     Host,
     HostCredential,
     HostStatus,
+    OPEN_PORT_STATES,
     Reachability,
     ReachMethod,
     ScanImport,
@@ -26,6 +28,7 @@ from .models import (
     Service,
 )
 from .parsers.mimikatz import EMPTY_NT, parse_mimikatz
+from .parsers.netstat import parse_netstat
 from .parsers.nmap import parse_nmap_xml
 from .parsers.nxc import parse_nxc_output
 from .parsers.nxc_users import parse_nxc_users
@@ -40,6 +43,26 @@ _LEVEL_RANK = {
     AccessLevel.admin: 2,
     AccessLevel.domain_admin: 3,
 }
+
+
+def decode_text(data: bytes) -> str:
+    """Decode an uploaded tool output, whatever wrote it.
+
+    PowerShell's `>` and Out-File (Windows PowerShell 5.1) write UTF-16LE with a
+    BOM, so `netstat -ano > out.txt` on a target arrives as UTF-16; most other
+    tools write UTF-8. Detect the BOM, or the telltale NUL bytes of BOM-less
+    UTF-16, before falling back to UTF-8.
+    """
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16", errors="replace")
+    if data.startswith(b"\xef\xbb\xbf"):
+        return data[3:].decode("utf-8", errors="replace")
+    sample = data[:4000]
+    if sample and sample.count(b"\0") > len(sample) // 4:
+        # ASCII text in UTF-16 has a NUL in every other byte; its position says which order.
+        le = sample[1::2].count(0) > sample[0::2].count(0)
+        return data.decode("utf-16-le" if le else "utf-16-be", errors="replace")
+    return data.decode("utf-8", errors="replace")
 
 
 def _get_or_create_host(session: Session, engagement_id: int, ip: str) -> tuple[Host, bool]:
@@ -105,7 +128,7 @@ def import_nmap(
     vantage_host_id: int | None = None,
 ) -> ScanImport:
     parsed_hosts = parse_nmap_xml(raw)
-    created = updated = 0
+    created = updated = skipped = 0
     touched: list[int] = []
     for ph in parsed_hosts:
         host, is_new = _get_or_create_host(session, engagement_id, ph.ip)
@@ -122,13 +145,23 @@ def import_nmap(
 
         existing = {(s.port, s.protocol): s for s in host.services}
         for svc in ph.services:
+            is_open = svc.state in OPEN_PORT_STATES
             known = existing.get((svc.port, svc.protocol))
             if known is not None:
+                if not is_open:
+                    continue  # a closed/filtered result says nothing new about a stored port
+                if known.state not in OPEN_PORT_STATES:
+                    known.state = svc.state  # this scan reached it, e.g. direct after a proxied one
                 # Fill blanks from a later or deeper scan; never overwrite
                 # values the user edited or an earlier scan already found.
                 for attr in ("service_name", "product", "version", "banner"):
                     if not getattr(known, attr) and getattr(svc, attr):
                         setattr(known, attr, getattr(svc, attr))
+                continue
+            if not is_open:
+                # Closed / filtered aren't open ports. Through proxychains nmap
+                # reports nearly every port this way, so storing them buries the real ones.
+                skipped += 1
                 continue
             session.add(
                 Service(
@@ -144,6 +177,8 @@ def import_nmap(
             )
 
     summary = f"Parsed {len(parsed_hosts)} host(s): {created} new, {updated} updated."
+    if skipped:
+        summary += f" {skipped} closed/filtered port result(s) not stored."
     record = ScanImport(
         engagement_id=engagement_id,
         tool="nmap",
@@ -379,6 +414,155 @@ def import_mimikatz(
     session.commit()
     session.refresh(record)
     return record
+
+
+NETSTAT_BANNER = "netstat:"  # banners we write; exploit hints treat these as "no product detected"
+
+
+def import_netstat(
+    session: Session,
+    engagement_id: int,
+    raw: str,
+    filename: str | None = None,
+    host_id: int | None = None,
+    add_peers: bool = False,
+) -> ScanImport:
+    """Record a host's listening ports from netstat / ss output taken on it.
+
+    For when nmap can't run (no route, no tooling, firewall). `host_id` is the
+    box the command ran on; without it the host is found, or created, from the
+    addresses in the output. Listening sockets become its open ports, filling
+    gaps only: ports an nmap scan already described keep that data. A port bound
+    only to loopback is stored with state "localhost" (reach it with a port
+    forward). With `add_peers`, hosts this box has connections with are added
+    too, as reachable through it, along with the server ports seen on them.
+    """
+    parsed = parse_netstat(raw)
+    if not parsed.listeners and not parsed.connections:
+        raise ValueError("no netstat / ss socket lines found")
+
+    host = session.get(Host, host_id) if host_id else None
+    if host is not None and host.engagement_id != engagement_id:
+        host = None
+    created = 0
+    if host is None:
+        if not parsed.local_ips:
+            raise ValueError("couldn't tell which host this ran on; pick it under 'Ran on'")
+        # Prefer an address already in the engagement, else the busiest one.
+        known = {
+            h.ip: h for h in session.exec(
+                select(Host).where(Host.engagement_id == engagement_id, Host.ip.in_(parsed.local_ips))
+            ).all()
+        }
+        ip = next((a for a in parsed.local_ips if a in known), parsed.local_ips[0])
+        host, is_new = _get_or_create_host(session, engagement_id, ip)
+        created += is_new
+    host.status = HostStatus.alive
+    host.last_seen = datetime.now(timezone.utc)
+    own_ips = set(parsed.local_ips) | {host.ip}
+
+    # Other addresses this box owns: a second NIC is a route into another network.
+    other_ips = [a for a in parsed.local_ips if a != host.ip]
+    if other_ips:
+        line = "netstat: also has address " + ", ".join(other_ips) + " (another network interface: possible pivot)"
+        if line not in (host.notes or ""):
+            host.notes = f"{host.notes}\n{line}" if host.notes else line
+    session.add(host)
+
+    existing = {(s.port, s.protocol): s for s in host.services}
+    ports_added = ports_filled = local_only = 0
+    for lst in parsed.listeners:
+        state = "localhost" if lst.scope == "loopback" else "open"
+        local_only += state == "localhost"
+        bits = [f"PID {lst.pid}" if lst.pid else None, lst.program]
+        if lst.scope == "loopback":
+            bits.append("only on " + ", ".join(sorted(lst.addresses)) + ": needs a port forward")
+        elif lst.scope == "specific":
+            off_host = sorted(a for a in lst.addresses if a not in (host.ip, "*"))
+            if off_host:
+                bits.append("only on " + ", ".join(off_host))
+        banner = f"{NETSTAT_BANNER} " + ", ".join(b for b in bits if b) if any(bits) else NETSTAT_BANNER
+        svc = existing.get((lst.port, lst.proto))
+        if svc is None:
+            session.add(Service(host_id=host.id, port=lst.port, protocol=lst.proto, state=state, banner=banner))
+            ports_added += 1
+        elif not svc.banner and not svc.product:
+            svc.banner = banner  # nmap saw the port but not what it is; the PID helps
+            session.add(svc)
+            ports_filled += 1
+
+    peers: dict[str, set[int]] = {}  # remote IP -> server ports seen on it
+    inbound: dict[str, set[int]] = {}  # remote IP -> our ports it connects in to
+    for c in parsed.connections:
+        if c.remote_ip in own_ips:
+            continue
+        ports = peers.setdefault(c.remote_ip, set())
+        if any(l.port == c.local_port and l.proto == c.proto for l in parsed.listeners):
+            inbound.setdefault(c.remote_ip, set()).add(c.local_port)  # a client of ours
+        else:
+            ports.add(c.remote_port)  # outbound: the peer serves on remote_port
+
+    def describe(ip: str) -> str:
+        parts = []
+        if peers[ip]:
+            parts.append("serves " + ", ".join(f":{p}" for p in sorted(peers[ip])))
+        if inbound.get(ip):
+            parts.append("connects in to " + ", ".join(f":{p}" for p in sorted(inbound[ip])))
+        return f"{ip} ({'; '.join(parts)})" if parts else ip
+
+    summary_bits = [
+        f"{len(parsed.listeners)} listening port(s) on {host.ip}: {ports_added} new, {ports_filled} filled in",
+    ]
+    if local_only:
+        summary_bits.append(f"{local_only} bound to localhost only")
+    if other_ips:
+        summary_bits.append("also has address " + ", ".join(other_ips))
+    if peers:
+        summary_bits.append("talks to " + ", ".join(describe(ip) for ip in sorted(peers, key=ipaddress_key)))
+
+    record = ScanImport(
+        engagement_id=engagement_id,
+        tool="netstat",
+        vantage_host_id=host.id,  # ran on this host; peers are reached through it
+        filename=filename,
+        raw=raw,
+        summary="",
+        hosts_created=created,
+        hosts_updated=0 if created else 1,
+    )
+    session.add(record)
+    session.flush()
+
+    if add_peers:
+        peers_added = 0
+        for ip, ports in peers.items():
+            peer, is_new = _get_or_create_host(session, engagement_id, ip)
+            peers_added += is_new
+            record.hosts_created += is_new
+            peer.status = HostStatus.alive
+            have = {(s.port, s.protocol) for s in peer.services}
+            for port in sorted(ports):
+                if (port, "tcp") not in have:
+                    session.add(Service(host_id=peer.id, port=port, protocol="tcp", state="open",
+                                        banner=f"{NETSTAT_BANNER} seen from {host.ip}"))
+            session.add(peer)
+            _record_reach(session, engagement_id, peer.id, host.id, record.id)
+        summary_bits.append(f"{peers_added} neighbour host(s) added")
+
+    record.summary = "; ".join(summary_bits) + "."
+    session.add(record)
+    session.commit()
+    session.refresh(record)
+    return record
+
+
+def ipaddress_key(ip: str) -> tuple:
+    """Sort key that orders IPs numerically (IPv4 before IPv6), anything unparsable last."""
+    try:
+        addr = ipaddress.ip_address(ip)
+        return (0, addr.version, int(addr), "")
+    except ValueError:
+        return (1, 0, 0, ip)
 
 
 def import_nxc_users(

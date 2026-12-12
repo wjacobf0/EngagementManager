@@ -25,7 +25,9 @@ from .database import get_session, init_db
 from .ingest import (
     import_groups,
     import_ldap_query,
+    decode_text,
     import_mimikatz,
+    import_netstat,
     import_nmap,
     import_nxc,
     import_nxc_users,
@@ -33,6 +35,7 @@ from .ingest import (
 )
 from .models import (
     _utcnow,
+    OPEN_PORT_STATES,
     AccessLevel,
     Credential,
     CredentialSource,
@@ -59,6 +62,7 @@ templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 templates.env.globals["known_apps"] = known_apps
 templates.env.globals["known_exploits"] = known_exploits
 templates.env.globals["exploit_checks"] = exploit_checks
+templates.env.globals["open_port_states"] = OPEN_PORT_STATES
 
 app = FastAPI(title="Engagement Manager")
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
@@ -114,7 +118,7 @@ def dashboard(request: Request, session: Session = Depends(get_session)):
         domain_users = session.exec(
             select(DomainUser).where(DomainUser.engagement_id == active.id)
         ).all()
-        open_ports = sum(len(h.services) for h in hosts)
+        open_ports = sum(1 for h in hosts for s in h.services if s.state in OPEN_PORT_STATES)
         stats = {
             "hosts": len(hosts),
             "alive": sum(1 for h in hosts if h.status.value == "alive"),
@@ -690,6 +694,18 @@ def add_service(
                 version=version or None,
             )
         )
+        session.commit()
+    return RedirectResponse(f"/hosts/{host_id}", status_code=303)
+
+
+@app.post("/hosts/{host_id}/services/prune")
+def prune_closed_services(host_id: int, session: Session = Depends(get_session)):
+    """Delete this host's closed / filtered port rows (e.g. a proxied nmap's noise)."""
+    host = session.get(Host, host_id)
+    if host:
+        for s in list(host.services):
+            if s.state not in OPEN_PORT_STATES:
+                session.delete(s)
         session.commit()
     return RedirectResponse(f"/hosts/{host_id}", status_code=303)
 
@@ -2121,14 +2137,20 @@ async def upload_scan(
     request: Request,
     files: list[UploadFile] = File(...),
     vantage: str = Form(""),
+    add_peers: str = Form(""),
     session: Session = Depends(get_session),
 ):
     active = _active_engagement(request, session)
     errors: list[str] = []
-    importers = {"nmap": import_nmap, "nxc": import_nxc, "mimikatz": import_mimikatz}
+    importers = {
+        "nmap": import_nmap,
+        "nxc": import_nxc,
+        "mimikatz": import_mimikatz,
+        "netstat": lambda s, e, raw, name, host_id: import_netstat(s, e, raw, name, host_id, bool(add_peers)),
+    }
     if active and tool in importers:
         eng_id = active.id
-        # For mimikatz this is the host the dump was taken on, not a pivot.
+        # For mimikatz / netstat this is the host the output was taken on, not a pivot.
         vantage_id = int(vantage) if vantage.strip().isdigit() else None
         importer = importers[tool]
         # Import each file on its own so one bad scan doesn't abort the batch.
@@ -2136,7 +2158,7 @@ async def upload_scan(
             if not f.filename:
                 continue
             try:
-                raw = (await f.read()).decode("utf-8", errors="replace")
+                raw = decode_text(await f.read())  # UTF-16 from PowerShell redirects too
                 importer(session, eng_id, raw, f.filename, vantage_id)
             except Exception as exc:  # noqa: BLE001 - show parse errors in the UI
                 session.rollback()

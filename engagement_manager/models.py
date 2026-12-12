@@ -147,6 +147,12 @@ class Host(SQLModel, table=True):
     )
 
 
+# Port states that mean "something answers here". nmap's closed / filtered
+# results aren't stored by imports (a scan through proxychains reports most
+# ports as closed), and rows a user sets to those states are listed apart.
+OPEN_PORT_STATES = ("open", "open|filtered", "localhost")  # localhost: netstat, loopback-only bind
+
+
 class Service(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
     host_id: int = Field(foreign_key="host.id", index=True)

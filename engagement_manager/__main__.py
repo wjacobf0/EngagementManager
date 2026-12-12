@@ -6,6 +6,7 @@
     engagement-manager import nmap FILE  --engagement NAME
     engagement-manager import nxc  FILE  --engagement NAME
     engagement-manager import mimikatz FILE --engagement NAME [--from HOST]   (HOST = box it was dumped on)
+    engagement-manager import netstat  FILE --engagement NAME [--from HOST] [--add-peers]   (HOST = box it ran on)
     engagement-manager where           print data directory and db path
 
 All data lives in a local SQLite file; nothing is sent anywhere.
@@ -19,7 +20,7 @@ from sqlmodel import Session, select
 
 from .config import get_config
 from .database import engine, init_db
-from .ingest import import_mimikatz, import_nmap, import_nxc
+from .ingest import decode_text, import_mimikatz, import_netstat, import_nmap, import_nxc
 from .models import Engagement, Host
 
 
@@ -50,7 +51,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
 def cmd_import(args: argparse.Namespace) -> int:
     init_db()
     try:
-        raw = open(args.file, "r", encoding="utf-8", errors="replace").read()
+        with open(args.file, "rb") as fh:
+            raw = decode_text(fh.read())  # UTF-16 from PowerShell redirects too
     except OSError as exc:
         print(f"error: cannot read {args.file}: {exc}", file=sys.stderr)
         return 1
@@ -63,8 +65,11 @@ def cmd_import(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 1
-        importer = {"nmap": import_nmap, "nxc": import_nxc, "mimikatz": import_mimikatz}[args.tool]
-        record = importer(session, eng.id, raw, args.file, vantage_id)
+        if args.tool == "netstat":
+            record = import_netstat(session, eng.id, raw, args.file, vantage_id, args.add_peers)
+        else:
+            importer = {"nmap": import_nmap, "nxc": import_nxc, "mimikatz": import_mimikatz}[args.tool]
+            record = importer(session, eng.id, raw, args.file, vantage_id)
         via = f" (via host {vantage_id})" if vantage_id else ""
         print(f"[{args.tool}] engagement '{eng.name}'{via}: {record.summary}")
     return 0
@@ -114,8 +119,10 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--no-open", dest="open", action="store_false", help="do not open a browser")
     serve.set_defaults(func=cmd_serve, open=True)
 
-    imp = sub.add_parser("import", help="import an nmap XML, nxc or mimikatz output file")
-    imp.add_argument("tool", choices=["nmap", "nxc", "mimikatz"])
+    imp = sub.add_parser("import", help="import an nmap XML, nxc, mimikatz or netstat output file")
+    imp.add_argument("tool", choices=["nmap", "nxc", "mimikatz", "netstat"])
+    imp.add_argument("--add-peers", action="store_true",
+                     help="netstat: also add hosts it has connections with, as reachable through it")
     imp.add_argument("file")
     imp.add_argument("-e", "--engagement", required=True, help="engagement name (created if new)")
     imp.add_argument(

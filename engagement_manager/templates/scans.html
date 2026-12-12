@@ -17,6 +17,7 @@
     <button id="tab-nmap" type="button" class="tab active" onclick="scanTab('nmap')">nmap XML</button>
     <button id="tab-nxc" type="button" class="tab" onclick="scanTab('nxc')">NetExec</button>
     <button id="tab-mimikatz" type="button" class="tab" onclick="scanTab('mimikatz')">Mimikatz</button>
+    <button id="tab-netstat" type="button" class="tab" onclick="scanTab('netstat')">netstat</button>
   </div>
 
   <form id="form-nmap" method="post" action="/scans/nmap" enctype="multipart/form-data">
@@ -67,6 +68,32 @@
         {% for h in hosts %}<option value="{{ h.id }}">{{ h.hostname or h.ip }}{% if h.hostname %} ({{ h.ip }}){% endif %}</option>{% endfor %}
       </select>
       <span class="muted small">The host you ran mimikatz on. Its hostname and domain are filled in from the dump if blank.</span>
+    </div>
+    <div class="modal-actions">
+      <button type="button" class="secondary" onclick="emClose('import-scan')">Cancel</button>
+      <button type="submit">Import</button>
+    </div>
+  </form>
+
+  <form id="form-netstat" class="hidden" method="post" action="/scans/netstat" enctype="multipart/form-data">
+    <p class="muted small">
+      For when nmap can't run. On the target, save <code>netstat -ano &gt; ns.txt</code> (Windows) or
+      <code>ss -tulpn</code> / <code>netstat -tulpn</code> (Linux) and import it. Listening ports are added
+      with their PID; ports bound only to localhost are marked <b>localhost</b> (reach them with a port forward).
+      Ports an nmap scan already described are left alone.
+    </p>
+    <div class="field"><label>netstat / ss output (.txt)</label><input type="file" name="files" accept=".txt,.log,text/plain" multiple required /></div>
+    <div class="field">
+      <label>Ran on</label>
+      <select name="vantage">
+        <option value="">Detect from the output</option>
+        {% for h in hosts %}<option value="{{ h.id }}">{{ h.hostname or h.ip }}{% if h.hostname %} ({{ h.ip }}){% endif %}</option>{% endfor %}
+      </select>
+      <span class="muted small">Detection uses the addresses the host's own sockets are bound to. Other addresses it owns are noted as a second network interface.</span>
+    </div>
+    <div class="field">
+      <label><input type="checkbox" name="add_peers" value="1" /> Also add hosts it has connections with</label>
+      <span class="muted small">Adds them as reachable through this host, with the server ports seen on them. Leave off if your own shell or listener is in the output, or your attack box gets added too.</span>
     </div>
     <div class="modal-actions">
       <button type="button" class="secondary" onclick="emClose('import-scan')">Cancel</button>
@@ -131,7 +158,7 @@
 
 <script>
   function scanTab(which){
-    for (const t of ['nmap', 'nxc', 'mimikatz']) {
+    for (const t of ['nmap', 'nxc', 'mimikatz', 'netstat']) {
       document.getElementById('tab-' + t).classList.toggle('active', which === t);
       document.getElementById('form-' + t).classList.toggle('hidden', which !== t);
     }

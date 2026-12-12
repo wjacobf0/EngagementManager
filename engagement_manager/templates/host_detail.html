@@ -92,7 +92,9 @@
 {% endmacro %}
 
 {% block body %}
-{% set services = host.services | sort(attribute='port') %}
+{% set all_services = host.services | sort(attribute='port') %}
+{% set services = all_services | selectattr('state', 'in', open_port_states) | list %}
+{% set closed_services = all_services | rejectattr('state', 'in', open_port_states) | list %}
 <div class="topbar">
   <a href="/hosts" class="muted">← Hosts</a>
   <h1 class="mono">{{ host.ip }}</h1>
@@ -352,6 +354,20 @@
       {% endfor %}
     </tbody>
   </table>
+  {% if closed_services %}
+  <details class="closed-ports">
+    <summary class="muted small">
+      {{ closed_services|length }} closed / filtered port{{ "s" if closed_services|length != 1 }} hidden
+      <span title="nmap through proxychains (-sT over SOCKS) reports most ports as closed when the proxy can't connect, so these are usually noise.">· often noise from a proxied scan</span>
+    </summary>
+    <div class="closed-list">
+      {% for s in closed_services %}<span class="proto" title="{{ s.service_name or '' }}">{{ s.port }}/{{ s.protocol }} {{ s.state }}</span>{% endfor %}
+    </div>
+    <form method="post" action="/hosts/{{ host.id }}/services/prune" onsubmit="return confirm('Delete the {{ closed_services|length }} closed / filtered port row(s) on this host? Open ports are kept.')">
+      <button class="danger small" type="submit">Delete closed / filtered rows</button>
+    </form>
+  </details>
+  {% endif %}
 </div>
 
 <dialog id="add-service" class="modal">
