@@ -288,6 +288,36 @@
           </form>
         </td>
       </tr>
+      {% for m in known_exploits(s.product, s.version, s.banner) %}
+      <tr class="exploit-row">
+        <td></td>
+        <td colspan="6">
+          <details class="exploits">
+            <summary>
+              <span class="badge sev-{{ m.top_severity }}">{{ m.exploits|length }} known exploit{{ "s" if m.exploits|length != 1 }}</span>
+              for detected <b>{{ m.product }} {{ m.version }}</b>
+              {% if m.distro %}<span class="muted small" title="Ubuntu/Debian/RHEL packages backport security fixes without changing the upstream version number.">· distro package, fixes may be backported</span>{% endif %}
+              <code class="cmd">{{ m.searchsploit }}</code>
+            </summary>
+            <ul class="exploit-list">
+              {% for e in m.exploits %}
+              <li>
+                <span class="badge sev-{{ e.severity }}">{{ e.kind }}</span>
+                {% if e.cve %}<a href="{{ e.nvd_url }}" target="_blank" rel="noopener noreferrer" class="mono">{{ e.cve }}</a>{% endif %}
+                {{ e.title }}
+                <span class="muted small">· affects {{ e.affects }}</span>
+                {% if e.note %}<div class="muted small">{{ e.note }}</div>{% endif %}
+                <div class="exploit-cmds">
+                  <code class="cmd">{{ e.searchsploit }}</code>
+                  {% if e.msf %}<code class="cmd">use {{ e.msf }}</code>{% endif %}
+                </div>
+              </li>
+              {% endfor %}
+            </ul>
+          </details>
+        </td>
+      </tr>
+      {% endfor %}
       {% else %}
       <tr><td colspan="7" class="muted">No open ports recorded. Use “+ Add port” or import an nmap scan.</td></tr>
       {% endfor %}
