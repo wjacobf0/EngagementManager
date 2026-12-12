@@ -74,6 +74,20 @@
 </form>
 {% endmacro %}
 
+{# Where the code is: Exploit-DB entries when there are any, and a GitHub PoC search. #}
+{% macro exploit_refs(x) %}
+<div class="exploit-refs muted small">
+  {% if x.edb_ids %}
+    Exploit-DB:
+    {% for id, url in x.edb_links[:4] %}<a href="{{ url }}" target="_blank" rel="noopener noreferrer" class="mono">{{ id }}</a>{{ "," if not loop.last }} {% endfor %}
+    {% if x.edb_ids|length > 4 %}+{{ x.edb_ids|length - 4 }} more{% endif %}
+  {% elif x.cve %}
+    <span title="searchsploit --cve finds nothing for this CVE. Public code, if any, is usually on GitHub.">No Exploit-DB entry</span>
+  {% endif %}
+  {% if x.github_url %}· <a href="{{ x.github_url }}" target="_blank" rel="noopener noreferrer">GitHub PoCs</a>{% endif %}
+</div>
+{% endmacro %}
+
 {% macro exploit_form(action, close_id, e=None) %}
 <form method="post" action="{{ action }}">
   <div class="field"><label>Title</label><input name="title" value="{{ e.title if e else '' }}" placeholder="CVE-2021-34527 PrintNightmare" required /></div>
@@ -310,9 +324,10 @@
                 <span class="muted small">· affects {{ e.affects }}</span>
                 {% if e.note %}<div class="muted small">{{ e.note }}</div>{% endif %}
                 <div class="exploit-cmds">
-                  <code class="cmd">{{ e.searchsploit }}</code>
+                  {% if e.searchsploit %}<code class="cmd">{{ e.searchsploit }}</code>{% endif %}
                   {% if e.msf %}<code class="cmd">use {{ e.msf }}</code>{% endif %}
                 </div>
+                {{ exploit_refs(e) }}
               </li>
               {% endfor %}
             </ul>
@@ -341,7 +356,9 @@
                 <div class="exploit-cmds">
                   {% for cmd in c.commands %}<code class="cmd">{{ g.fill(cmd) }}</code>{% endfor %}
                   {% if c.msf %}<code class="cmd">use {{ c.msf }}</code>{% endif %}
+                  {% if c.searchsploit and c.searchsploit not in c.commands %}<code class="cmd">{{ c.searchsploit }}</code>{% endif %}
                 </div>
+                {% if c.cve or c.edb_ids %}{{ exploit_refs(c) }}{% endif %}
               </li>
               {% endfor %}
             </ul>
