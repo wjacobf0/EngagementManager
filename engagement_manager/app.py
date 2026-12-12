@@ -4,8 +4,10 @@ Runs as a single local process backed by SQLite. The active engagement is
 remembered in a cookie so links and forms stay clean.
 """
 import base64
+import binascii
 import json
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -18,6 +20,7 @@ from sqlmodel import Session, select
 from .crypto import decrypt_secret, encrypt_secret
 from .known_exploits import exploit_checks, known_exploits
 from .known_ports import known_apps
+from .parsers.kirbi import read_kirbi
 from .database import get_session, init_db
 from .ingest import (
     import_groups,
@@ -915,19 +918,46 @@ def _decode_ticket_flags(flags_hex: str | None) -> list[str]:
     return [name for bit, name in _TICKET_FLAGS if val & bit]
 
 
-def _parse_kirbi_name(filename: str) -> dict:
-    """Best-effort fields from a mimikatz `.kirbi` filename.
+_ETYPE_NAMES = {1: "DES-CBC-CRC", 3: "DES-CBC-MD5", 17: "AES128", 18: "AES256", 23: "RC4-HMAC"}
 
-    Tickets whose name carries no user@service part (e.g. `[0;3e7]-0-3-...kirbi`)
-    come back with a blank username; the row still stores the ticket and the
-    operator can fill in the rest.
+
+def _parse_kirbi_name(filename: str, data: bytes | None = None) -> dict:
+    """Fields of a mimikatz `.kirbi` ticket.
+
+    The ticket's own KRB-CRED content is authoritative when `data` is given and
+    readable (see parsers/kirbi.py); the filename fills in the logon-session LUID
+    and anything the content lacks. SYSTEM-session exports such as
+    `[0;3e7]-0-1-40a10000.kirbi` have no user@service in the name, so without the
+    content they come back with a blank username.
     """
+    info = _parse_kirbi_filename(filename)
+    k = read_kirbi(data) if data else None
+    if k is None:
+        return info
+    if k.client:
+        info["username"] = k.client
+    if k.client_realm:
+        info["domain"] = k.client_realm
+    if k.service:
+        info["service"] = k.service
+        info["service_class"] = k.service.split("/", 1)[0] if "/" in k.service else None
+        info["is_tgt"] = k.is_tgt
+    if k.flags is not None:
+        info["flags"] = f"{k.flags:08x}"
+    info.update(start=k.start, end=k.end, renew_till=k.renew_till,
+                etype=_ETYPE_NAMES.get(k.ticket_etype, k.ticket_etype), from_content=True)
+    return info
+
+
+def _parse_kirbi_filename(filename: str) -> dict:
+    """Best-effort fields from a mimikatz `.kirbi` filename alone."""
     stem = filename
     if stem.lower().endswith(".kirbi"):
         stem = stem[: -len(".kirbi")]
     info = {
         "luid": None, "flags": None, "username": "", "domain": None,
         "service": None, "service_class": None, "is_tgt": False,
+        "start": None, "end": None, "renew_till": None, "etype": None, "from_content": False,
     }
     m = _KIRBI_NAME_RE.match(stem)
     if not m:
@@ -1003,18 +1033,31 @@ def _ticket_usage(ttype: str, service_class: str | None, target: str | None,
     return steps
 
 
-def _analyze_ticket(filename: str) -> dict:
-    """Read a .kirbi filename into display facts: ticket type, what it reaches,
-    the session it came from, decoded flags, the techniques it is relevant to,
-    and concrete usage steps. Purely descriptive — it only interprets the
-    filename, nothing is run.
+def _ticket_bytes(cred: Credential) -> bytes | None:
+    """The stored .kirbi bytes of a ticket credential, or None if unreadable."""
+    try:
+        return base64.b64decode(decrypt_secret(cred.secret_encrypted))
+    except (ValueError, binascii.Error):
+        return None
+
+
+def _analyze_ticket(filename: str, data: bytes | None = None) -> dict:
+    """Read a .kirbi ticket into display facts: ticket type, what it reaches,
+    the session it came from, decoded flags, validity, the techniques it is
+    relevant to, and concrete usage steps. Purely descriptive — it reads the
+    ticket's content (when `data` is given) and filename; nothing is run.
     """
-    p = _parse_kirbi_name(filename)
+    p = _parse_kirbi_name(filename, data)
     user = p["username"] or "(unknown)"
     is_machine = user.endswith("$")
     flags = _decode_ticket_flags(p["flags"])
     svc_class = (p["service_class"] or "").lower()
     target = p["service"].split("/", 1)[1] if p["service"] and "/" in p["service"] else None
+    # A service name with no '/' is an account, not an SPN: e.g. "MS01$", a
+    # ticket from the computer to its own account. It only reaches that computer.
+    self_account = bool(p["service"]) and "/" not in p["service"]
+    if self_account and p["service"].endswith("$"):
+        target = p["service"][:-1]
 
     if p["is_tgt"]:
         ttype = "TGT"
@@ -1046,11 +1089,23 @@ def _analyze_ticket(filename: str) -> dict:
             "that service and does not work anywhere else."
         )
         access = f"Service ticket: authenticates to {reaches} on {target or 'the target'} as {user}."
+        if self_account:
+            service_use = None
+            type_desc = (
+                f"A service ticket issued to the account {p['service']} rather than to an SPN. "
+                + ("Windows computers request these for their own account (local Kerberos use). "
+                   if p["service"] == user else "")
+                + f"It is only accepted by {target or p['service']} itself."
+            )
+            access = (f"Service ticket to the {p['service']} account: works only against "
+                      f"{target or p['service']}, as {user}.")
+            if is_machine and p["service"] == user:
+                access += " You already hold SYSTEM there if you exported it, so it adds little."
     else:
         service_use = None
         type_name = "Unknown ticket"
-        type_desc = "The ticket type could not be read from the filename."
-        access = "Ticket type could not be read from the filename."
+        type_desc = "The ticket type could not be read from its content or filename."
+        access = "Ticket type could not be read from its content or filename."
 
     # Which logon session the ticket was exported from.
     session_label = "user logon session"
@@ -1086,13 +1141,18 @@ def _analyze_ticket(filename: str) -> dict:
 
     usage = _ticket_usage(ttype, p["service_class"], target, user, filename)
 
+    now = datetime.now(timezone.utc)
     return {
         "type": ttype, "type_name": type_name, "type_desc": type_desc,
         "service": p["service"], "service_class": p["service_class"],
         "service_use": service_use, "target": target,
-        "principal": user, "is_machine": is_machine, "session": session_label,
+        "principal": user, "realm": p["domain"], "is_machine": is_machine, "session": session_label,
         "flags": flags, "access": access, "techniques": techniques,
         "usage": usage,
+        "start": p["start"], "end": p["end"], "renew_till": p["renew_till"], "etype": p["etype"],
+        "expired": bool(p["end"] and p["end"] < now),
+        "renewable": bool(p["renew_till"] and p["renew_till"] > now and "renewable" in flags),
+        "from_content": p["from_content"],
     }
 
 
@@ -1141,7 +1201,7 @@ def _tickets_for_host(session: Session, host: Host) -> list[dict]:
     rows = [
         {"c": c, "analysis": a}
         for c in tickets
-        if _ticket_valid_for_host((a := _analyze_ticket(c.ticket_filename)), host)
+        if _ticket_valid_for_host((a := _analyze_ticket(c.ticket_filename, _ticket_bytes(c))), host)
     ]
     # Broadest first (TGT), then by principal.
     rows.sort(key=lambda r: (r["analysis"]["type"] != "TGT", r["analysis"]["principal"]))
@@ -1173,7 +1233,7 @@ def credentials_page(request: Request, session: Session = Depends(get_session)):
                 {"c": c, "secret": secret, "cracked": cracked,
                  "protos": ", ".join(protos) or "—",
                  "is_ticket": bool(c.ticket_filename),
-                 "analysis": _analyze_ticket(c.ticket_filename) if c.ticket_filename else None}
+                 "analysis": _analyze_ticket(c.ticket_filename, _ticket_bytes(c)) if c.ticket_filename else None}
             )
     return templates.TemplateResponse(
         request,
@@ -1220,14 +1280,15 @@ async def upload_tickets(
 
     Each ticket's raw bytes are base64-encoded and encrypted into the usual
     secret field, so it re-downloads byte-for-byte for use with Rubeus /
-    impacket. The filename supplies the username, service and TGT-vs-service
-    distinction. Re-uploading the same filename is ignored, so pointing this at
-    a whole export folder twice is harmless.
+    impacket. The client, realm and service are read from the ticket itself,
+    falling back to the filename. Re-uploading the same filename doesn't add a
+    second row, so pointing this at a whole export folder twice is harmless; it
+    does fill in a row an older version stored as "(unknown)".
     """
     active = _active_engagement(request, session)
     if active:
         existing = {
-            c.ticket_filename
+            c.ticket_filename: c
             for c in session.exec(
                 select(Credential).where(
                     Credential.engagement_id == active.id,
@@ -1237,28 +1298,39 @@ async def upload_tickets(
         }
         for f in files:
             name = (f.filename or "").strip()
-            if not name or not name.lower().endswith(".kirbi") or name in existing:
+            if not name or not name.lower().endswith(".kirbi"):
+                continue
+            known = existing.get(name)
+            if known is not None and known.username != "(unknown)":
                 continue
             data = await f.read()
             if not data:
                 continue
-            info = _parse_kirbi_name(name)
-            kind = "TGT" if info["is_tgt"] else "service ticket"
+            info = _parse_kirbi_name(name, data)
+            kind = "TGT" if info["is_tgt"] else ("service ticket" if info["service"] else "ticket")
             svc = info["service"]
             note = f"mimikatz {kind}" + (f" · {svc}" if svc else "")
-            session.add(
-                Credential(
-                    engagement_id=active.id,
-                    domain=info["domain"],
-                    username=info["username"] or "(unknown)",
-                    secret_encrypted=encrypt_secret(base64.b64encode(data).decode()),
-                    secret_type=SecretType.kerberos,
-                    source=CredentialSource.dump,
-                    ticket_filename=name,
-                    notes=note,
-                )
+            if known is not None:
+                # Stored before tickets were read by content; fill in what it is.
+                if info["username"]:
+                    known.username = info["username"]
+                    known.domain = known.domain or info["domain"]
+                    if not known.notes or known.notes.startswith("mimikatz "):
+                        known.notes = note
+                    session.add(known)
+                continue
+            cred = Credential(
+                engagement_id=active.id,
+                domain=info["domain"],
+                username=info["username"] or "(unknown)",
+                secret_encrypted=encrypt_secret(base64.b64encode(data).decode()),
+                secret_type=SecretType.kerberos,
+                source=CredentialSource.dump,
+                ticket_filename=name,
+                notes=note,
             )
-            existing.add(name)
+            session.add(cred)
+            existing[name] = cred
         session.commit()
     return RedirectResponse("/credentials", status_code=303)
 
@@ -1410,7 +1482,7 @@ def topology_data(request: Request, session: Session = Depends(get_session)):
             Credential.ticket_filename.is_not(None),
         )
     ).all()
-    analyses = [_analyze_ticket(t.ticket_filename) for t in tickets]
+    analyses = [_analyze_ticket(t.ticket_filename, _ticket_bytes(t)) for t in tickets]
     ticket_counts = {
         hid: sum(1 for a in analyses if _ticket_valid_for_host(a, node.host))
         for hid, node in topo.nodes.items()

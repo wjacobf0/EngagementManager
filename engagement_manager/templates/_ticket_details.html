@@ -14,6 +14,16 @@
   {% if a.service %}<div class="field"><label>Service (SPN)</label><div class="mono">{{ a.service }}</div></div>{% endif %}
   {% if a.service_use %}<div class="field"><label>What “{{ a.service_class }}” is for</label><div class="muted small">{{ a.service_use }}</div></div>{% endif %}
   <div class="field"><label>Captured from</label><div>{{ a.session }}</div></div>
+  {% if a.end %}
+  <div class="field"><label>Valid</label>
+    <div class="mono small">
+      {% if a.start %}{{ a.start.strftime('%Y-%m-%d %H:%M') }} → {% endif %}{{ a.end.strftime('%Y-%m-%d %H:%M') }} UTC
+      {% if a.expired %}<span class="badge down">expired</span>{% else %}<span class="badge alive">valid</span>{% endif %}
+    </div>
+    {% if a.renew_till %}<div class="muted small">Renewable until {{ a.renew_till.strftime('%Y-%m-%d %H:%M') }} UTC{% if a.expired and a.renewable %}: renew it (Rubeus renew) to use it again{% endif %}.</div>{% endif %}
+    {% if a.etype %}<div class="muted small">Ticket encrypted with {{ a.etype }}.</div>{% endif %}
+  </div>
+  {% endif %}
   {% if a.flags %}
   <div class="field"><label>Ticket flags</label>
     <div class="protos">{% for f in a.flags %}<span class="proto">{{ f }}</span>{% endfor %}</div>
