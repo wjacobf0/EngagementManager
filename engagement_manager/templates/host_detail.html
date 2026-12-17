@@ -324,6 +324,7 @@
                 <span class="muted small">· affects {{ e.affects }}</span>
                 {% if e.note %}<div class="muted small">{{ e.note }}</div>{% endif %}
                 <div class="exploit-cmds">
+                  {% if e.test %}<code class="cmd" title="Command to confirm the vuln (replace TARGET with the host).">{{ e.test }}</code>{% endif %}
                   {% if e.searchsploit %}<code class="cmd">{{ e.searchsploit }}</code>{% endif %}
                   {% if e.msf %}<code class="cmd">use {{ e.msf }}</code>{% endif %}
                 </div>
