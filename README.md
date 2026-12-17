@@ -250,6 +250,19 @@ merge duplicates: the duplicate's per-host results move onto the credential you
 keep, keeping the stronger access level where both have one, and the duplicate
 is deleted.
 
+Download buttons at the foot of the page export the engagement's credentials as
+plain, de-duplicated, one-per-line wordlists ready for NetExec: **usernames**
+(bare account names, for `-u`), **passwords** (plaintext secrets plus any
+cracked plaintext, for `-p`), and **NT hashes** (NT/NTLM/LM, lowercased, for
+`-H` pass-the-hash). Kerberos tickets and SSH keys are left out — neither is a
+spray input (tickets download individually). Point nxc straight at them:
+
+```bash
+nxc smb 10.0.0.0/24 -u users.txt -p passwords.txt          # spray every combo
+nxc smb 10.0.0.0/24 -u users.txt -H nt_hashes.txt          # pass-the-hash
+nxc smb 10.0.0.0/24 -u users.txt -p passwords.txt --no-bruteforce  # pair line-by-line
+```
+
 The **Coverage & Gaps** page answers "where haven't I tried this credential
 yet?" It infers which login protocols each host offers from its open ports
 (SMB, WinRM, SSH, RDP, MSSQL, LDAP, FTP, WMI) and checks them against what each

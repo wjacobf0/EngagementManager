@@ -1236,14 +1236,109 @@ def _tickets_for_host(session: Session, host: Host) -> list[dict]:
     return rows
 
 
+# Secret types whose value is an NT/NTLM/LM hash usable with `nxc -H` (pass-the-hash).
+_HASH_SECRET_TYPES = {SecretType.ntlm, SecretType.nt_hash, SecretType.lm_hash}
+# Secret types whose value is a plaintext password usable with `nxc -p`.
+_PASSWORD_SECRET_TYPES = {SecretType.password, SecretType.other}
+
+# kind -> (download filename, short "what it feeds" label used in the UI).
+_NXC_LISTS = {
+    "usernames": ("users.txt", "usernames (-u)"),
+    "passwords": ("passwords.txt", "passwords (-p)"),
+    "hashes": ("nt_hashes.txt", "NT hashes (-H)"),
+}
+
+
+def _decrypt_or_none(ciphertext: Optional[str]) -> Optional[str]:
+    if not ciphertext:
+        return None
+    try:
+        return decrypt_secret(ciphertext)
+    except ValueError:
+        return None
+
+
+def _nxc_wordlists(creds: list[Credential]) -> dict[str, list[str]]:
+    """Build de-duplicated NetExec wordlists from an engagement's credentials.
+
+    Returns three one-value-per-line lists, each ready to feed straight into nxc:
+
+      usernames -> every distinct account (bare sAMAccountName, no domain), for -u
+      passwords -> plaintext secrets plus any cracked plaintext, for -p
+      hashes    -> NT / NTLM / LM hashes (lowercased), for -H pass-the-hash
+
+    Kerberos tickets and SSH keys are left out: neither is sprayable with -p/-H
+    (tickets download separately, SSH keys aren't a NetExec input). A cracked
+    plaintext is treated as a password whatever the stored secret's type, so a
+    cracked NT hash contributes both its hash and the recovered password.
+    """
+    users: dict[str, str] = {}      # lowercased name -> first-seen casing
+    passwords: list[str] = []
+    hashes: list[str] = []
+    seen_pw: set[str] = set()
+    seen_hash: set[str] = set()
+
+    def _add_password(value: Optional[str]) -> None:
+        if value and value not in seen_pw:
+            seen_pw.add(value)
+            passwords.append(value)
+
+    for c in creds:
+        uname = (c.username or "").strip()
+        if uname and uname != "(unknown)":
+            users.setdefault(uname.lower(), uname)
+        secret = _decrypt_or_none(c.secret_encrypted)
+        if secret and c.secret_type in _HASH_SECRET_TYPES:
+            h = secret.strip().lower()
+            if h and h not in seen_hash:
+                seen_hash.add(h)
+                hashes.append(h)
+        elif c.secret_type in _PASSWORD_SECRET_TYPES:
+            _add_password(secret)
+        _add_password(_decrypt_or_none(c.cracked_encrypted))
+
+    return {
+        "usernames": sorted(users.values(), key=str.lower),
+        "passwords": sorted(passwords, key=str.lower),
+        "hashes": sorted(hashes),
+    }
+
+
+@app.get("/credentials/download/{kind}")
+def download_credential_list(
+    kind: str, request: Request, session: Session = Depends(get_session)
+):
+    """Download the engagement's credentials as an nxc-ready wordlist.
+
+    kind = usernames | passwords | hashes. Each is a plain, de-duplicated,
+    one-per-line text file to point nxc's -u / -p / -H straight at.
+    """
+    active = _active_engagement(request, session)
+    if not active or kind not in _NXC_LISTS:
+        return RedirectResponse("/credentials", status_code=303)
+    creds = session.exec(
+        select(Credential).where(Credential.engagement_id == active.id)
+    ).all()
+    lines = _nxc_wordlists(creds)[kind]
+    body = "\n".join(lines) + ("\n" if lines else "")
+    filename = _NXC_LISTS[kind][0]
+    return Response(
+        content=body,
+        media_type="text/plain",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
 @app.get("/credentials", response_class=HTMLResponse)
 def credentials_page(request: Request, session: Session = Depends(get_session)):
     active = _active_engagement(request, session)
     rows = []
+    nxc_counts = {"usernames": 0, "passwords": 0, "hashes": 0}
     if active:
         creds = session.exec(
             select(Credential).where(Credential.engagement_id == active.id)
         ).all()
+        nxc_counts = {k: len(v) for k, v in _nxc_wordlists(creds).items()}
         for c in creds:
             try:
                 secret = decrypt_secret(c.secret_encrypted)
@@ -1266,7 +1361,8 @@ def credentials_page(request: Request, session: Session = Depends(get_session)):
     return templates.TemplateResponse(
         request,
         "credentials.html",
-        _ctx(request, session, rows=rows, secret_types=list(SecretType)),
+        _ctx(request, session, rows=rows, secret_types=list(SecretType),
+             nxc_counts=nxc_counts),
     )
 
 
