@@ -5,7 +5,7 @@
 A local, **Python-only** tool for keeping track of a penetration test: hosts,
 services, users, credentials (passwords and hashes), per-host progress
 (foothold / local.txt / privesc / proof.txt), proof screenshots, exploits,
-findings, and the output of `nmap` and NetExec (`nxc`) scans. No Node, no
+findings, and the output of `nmap`, NetExec (`nxc`), and `gobuster` scans. No Node, no
 Docker, no database server. It runs on
 Kali or Windows with a single `pipx install` and one command, stores everything
 in a local SQLite file, and opens a web UI in your browser.
@@ -101,6 +101,12 @@ engagement-manager import nmap acme.xml -e "ACME Internal"
 # NetExec: redirect console output to a file, then import it
 nxc smb 10.0.0.0/24 -u users.txt -p passwords.txt | tee acme-nxc.txt
 engagement-manager import nxc acme-nxc.txt -e "ACME Internal"
+
+# gobuster dir: capture the console output (or use -o), then import it
+gobuster dir -u http://10.0.0.7 -w /usr/share/dirb/wordlists/big.txt -k -r | tee acme-gb.txt
+engagement-manager import gobuster acme-gb.txt -e "ACME Internal"
+# a -o results file has no "[+] Url:" banner, so name the target yourself:
+engagement-manager import gobuster acme-gb-o.txt -e "ACME Internal" --url http://10.0.0.7
 ```
 
 On Windows the same commands work, with one catch: the importer expects UTF-8,
@@ -166,6 +172,10 @@ engagement-manager where         # print the data directory, db, and key paths
 - **NetExec / CrackMapExec** console output: hosts, domain, OS banner, and
   `domain\user:secret` results, including which succeeded and where they gained
   admin. Hashes vs. passwords are detected heuristically.
+- **gobuster dir** output (console capture or a `-o` results file): the target
+  host and web port, plus each discovered path with its status code, response
+  size, and redirect target. Paths are listed on the host page and de-duplicate
+  per URL, so re-running with a bigger wordlist only adds what's new.
 
 ## Where your data lives
 
@@ -220,6 +230,8 @@ The rest of the host page holds:
   this is what the Topology map is drawn from.
 - **Findings:** vulnerabilities on this host, added and edited in place.
 - **Open ports / services:** filled in by imports, editable by hand.
+- **Web paths:** directories and files found by imported gobuster scans, with
+  status, size, and redirect target, grouped by target URL.
 - **Credentials proven here:** which credentials worked and at what access level.
 - **Scripts:** scripts or snippets tied to the host (a tunnel or pivot script,
   for example), written in place or uploaded, and downloadable again.
@@ -365,6 +377,7 @@ page, and the account's "Credential" badge lights up.
 Engagement                   one assessment; scopes everything below
   Host                       a target computer (IP, hostname, nickname, OS, domain, tags)
     Service                  an open port / service on that host
+    WebPath                  a web path found on it by gobuster (status, size, redirect)
     Evidence                 a proof screenshot (image bytes stored in the db)
     Exploit                  an exploit used (source URL; modified code + changes)
     Script                   a script or snippet attached to the host (e.g. a tunnel script)
@@ -372,7 +385,7 @@ Engagement                   one assessment; scopes everything below
   Credential                 username + secret, and cracked plaintext (Fernet-encrypted at rest)
   Finding                    a vulnerability (severity, impact, steps), optionally per-host
   Reachability               how a host is reached: directly, or via a pivot host and method
-  ScanImport                 raw nmap/nxc upload + parsed summary + where it was run from
+  ScanImport                 raw scan upload (nmap/nxc/gobuster/…) + parsed summary + where it was run from
   DomainUser                 an enumerated account (domain, username, RID, description),
                              any Kerberoast/AS-REP hash matched to it (encrypted), and
                              LDAP --query attributes incl. effective write permissions

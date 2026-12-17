@@ -3,6 +3,7 @@
     Engagement                   -- one assessment; scopes everything below
       |- Host                    -- a target computer
       |    |- Service            -- an open port / service on that host
+      |    |- WebPath            -- a web path found on it (gobuster dir)
       |- Credential              -- a username + secret (encrypted at rest)
       |- ScanImport              -- a raw nmap/nxc upload + parsed summary
       |- DomainUser              -- an account enumerated from an nxc user listing
@@ -129,6 +130,10 @@ class Host(SQLModel, table=True):
         back_populates="host",
         sa_relationship_kwargs={"cascade": "all, delete-orphan"},
     )
+    web_paths: list["WebPath"] = Relationship(
+        back_populates="host",
+        sa_relationship_kwargs={"cascade": "all, delete-orphan"},
+    )
     host_credentials: list["HostCredential"] = Relationship(
         back_populates="host",
         sa_relationship_kwargs={"cascade": "all, delete-orphan"},
@@ -165,6 +170,28 @@ class Service(SQLModel, table=True):
     banner: Optional[str] = None
 
     host: Optional[Host] = Relationship(back_populates="services")
+
+
+class WebPath(SQLModel, table=True):
+    """A web path found on a host by directory brute force (gobuster dir).
+
+    `base_url` is the URL the scan targeted (scheme, name, optional port), kept
+    whole so paths found on different virtual hosts of the same box stay
+    distinct. Rows de-duplicate on (host, base_url, path); a re-import updates
+    the stored status/size/redirect to the latest result.
+    """
+    id: Optional[int] = Field(default=None, primary_key=True)
+    host_id: int = Field(foreign_key="host.id", index=True)
+    base_url: str                 # e.g. "http://192.168.189.149" (no trailing /)
+    port: int = Field(default=80)
+    path: str                     # e.g. "/admin", always with a leading /
+    status: Optional[int] = None  # HTTP status gobuster saw
+    size: Optional[int] = None    # response size in bytes
+    redirect: Optional[str] = None  # [--> target] if the response redirected
+    source: str = Field(default="gobuster")
+    created_at: datetime = Field(default_factory=_utcnow)
+
+    host: Optional[Host] = Relationship(back_populates="web_paths")
 
 
 class Credential(SQLModel, table=True):

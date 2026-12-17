@@ -18,6 +18,7 @@
     <button id="tab-nxc" type="button" class="tab" onclick="scanTab('nxc')">NetExec</button>
     <button id="tab-mimikatz" type="button" class="tab" onclick="scanTab('mimikatz')">Mimikatz</button>
     <button id="tab-netstat" type="button" class="tab" onclick="scanTab('netstat')">netstat</button>
+    <button id="tab-gobuster" type="button" class="tab" onclick="scanTab('gobuster')">Gobuster</button>
   </div>
 
   <form id="form-nmap" method="post" action="/scans/nmap" enctype="multipart/form-data">
@@ -101,6 +102,32 @@
     </div>
   </form>
 
+  <form id="form-gobuster" class="hidden" method="post" action="/scans/gobuster" enctype="multipart/form-data">
+    <p class="muted small">
+      Save <code>gobuster dir</code> output (<code>gobuster dir -u http://TARGET -w wordlist | tee gb.txt</code>,
+      or its <code>-o</code> file) and import it. The paths found are listed on the target's host page, and the
+      web port is recorded as an open service. Re-importing refreshes a path's status. You can select several files at once.
+    </p>
+    <div class="field"><label>Gobuster output (.txt)</label><input type="file" name="files" accept=".txt,.log,text/plain" multiple required /></div>
+    <div class="field">
+      <label>Target URL (optional)</label>
+      <input name="target_url" placeholder="http://192.168.189.149" />
+      <span class="muted small">Normally read from the <code>[+] Url:</code> banner. Required for a <code>-o</code> results file, which has no banner; also overrides the banner if set.</span>
+    </div>
+    <div class="field">
+      <label>Scanned from</label>
+      <select name="vantage">
+        <option value="">Operator box (direct)</option>
+        {% for h in hosts %}<option value="{{ h.id }}">via {{ h.hostname or h.ip }}{% if h.hostname %} ({{ h.ip }}){% endif %}</option>{% endfor %}
+      </select>
+      <span class="muted small">Pick a pivot if you ran this scan tunneled through another host.</span>
+    </div>
+    <div class="modal-actions">
+      <button type="button" class="secondary" onclick="emClose('import-scan')">Cancel</button>
+      <button type="submit">Import</button>
+    </div>
+  </form>
+
   <p class="muted small modal-foot">Prefer the terminal? <code>engagement-manager import nmap scan.xml -e "{{ active.name }}"</code></p>
 </dialog>
 
@@ -158,7 +185,7 @@
 
 <script>
   function scanTab(which){
-    for (const t of ['nmap', 'nxc', 'mimikatz', 'netstat']) {
+    for (const t of ['nmap', 'nxc', 'mimikatz', 'netstat', 'gobuster']) {
       document.getElementById('tab-' + t).classList.toggle('active', which === t);
       document.getElementById('form-' + t).classList.toggle('hidden', which !== t);
     }

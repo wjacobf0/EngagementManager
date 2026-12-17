@@ -6,6 +6,7 @@ parsing and merge behaviour stays identical regardless of entry point.
 import ipaddress
 import json
 from datetime import datetime, timezone
+from urllib.parse import urlsplit
 
 from sqlalchemy import func
 from sqlmodel import Session, select
@@ -26,7 +27,9 @@ from .models import (
     ScanImport,
     SecretType,
     Service,
+    WebPath,
 )
+from .parsers.gobuster import parse_gobuster
 from .parsers.mimikatz import EMPTY_NT, parse_mimikatz
 from .parsers.netstat import parse_netstat
 from .parsers.nmap import parse_nmap_xml
@@ -304,6 +307,118 @@ def import_nxc(
     session.flush()
     for host_id in touched:
         _record_reach(session, engagement_id, host_id, vantage_host_id, record.id)
+    session.commit()
+    session.refresh(record)
+    return record
+
+
+def import_gobuster(
+    session: Session,
+    engagement_id: int,
+    raw: str,
+    filename: str | None = None,
+    vantage_host_id: int | None = None,
+    url: str | None = None,
+) -> ScanImport:
+    """Store web paths found by `gobuster dir` on the target host.
+
+    The target comes from the `[+] Url:` banner in the output; an `-o` results
+    file has no banner, so `url` lets the caller supply (or override) it. The
+    host is matched by IP or hostname from the URL — created if new — and the
+    web port itself is recorded as an open service. Paths de-duplicate on
+    (host, base URL, path); a re-import refreshes status, size, and redirect.
+    """
+    parsed = parse_gobuster(raw)
+    base = (url or "").strip().rstrip("/") or parsed.url
+    if not base:
+        raise ValueError(
+            "no '[+] Url:' banner in the output (a gobuster -o file omits it); "
+            "enter the target URL"
+        )
+    if "://" not in base:
+        base = "http://" + base
+    if not parsed.entries:
+        raise ValueError("no gobuster result lines found")
+
+    parts = urlsplit(base)
+    name = parts.hostname or ""
+    if not name:
+        raise ValueError(f"can't tell the target host from URL {base!r}")
+    scheme = (parts.scheme or "http").lower()
+    port = parts.port or (443 if scheme == "https" else 80)
+
+    # Match the URL's name against a known host by IP or hostname; create by IP
+    # (or by name, for a vhost we only know by name) if it's new.
+    host = session.exec(
+        select(Host).where(
+            Host.engagement_id == engagement_id,
+            (Host.ip == name) | (func.lower(Host.hostname) == name.lower()),
+        )
+    ).first()
+    created = 0
+    if host is None:
+        host, is_new = _get_or_create_host(session, engagement_id, name)
+        created += is_new
+    host.status = HostStatus.alive
+    host.last_seen = datetime.now(timezone.utc)
+    session.add(host)
+
+    # Something answered on this port, so record the service if nmap hasn't.
+    svc = next((s for s in host.services if s.port == port and s.protocol == "tcp"), None)
+    if svc is None:
+        session.add(Service(host_id=host.id, port=port, protocol="tcp", state="open", service_name=scheme))
+    elif not svc.service_name:
+        svc.service_name = scheme
+        session.add(svc)
+
+    existing = {
+        (w.base_url.lower(), w.path): w
+        for w in session.exec(
+            select(WebPath).where(WebPath.host_id == host.id)
+        ).all()
+    }
+    added = updated = known = 0
+    for e in parsed.entries:
+        cur = existing.get((base.lower(), e.path))
+        if cur is None:
+            session.add(
+                WebPath(
+                    host_id=host.id,
+                    base_url=base,
+                    port=port,
+                    path=e.path,
+                    status=e.status,
+                    size=e.size,
+                    redirect=e.redirect,
+                )
+            )
+            added += 1
+        elif (cur.status, cur.size, cur.redirect) != (e.status, e.size, e.redirect):
+            cur.status, cur.size, cur.redirect = e.status, e.size, e.redirect
+            session.add(cur)
+            updated += 1
+        else:
+            known += 1
+
+    summary = f"Parsed {len(parsed.entries)} path(s) on {base}: {added} new"
+    if updated:
+        summary += f", {updated} updated"
+    if known:
+        summary += f", {known} already known"
+    summary += "."
+    record = ScanImport(
+        engagement_id=engagement_id,
+        tool="gobuster",
+        vantage_host_id=vantage_host_id,
+        filename=filename,
+        raw=raw,
+        summary=summary,
+        hosts_created=created,
+        hosts_updated=0 if created else 1,
+    )
+    session.add(record)
+    session.flush()
+    _record_reach(session, engagement_id, host.id, vantage_host_id, record.id)
     session.commit()
     session.refresh(record)
     return record

@@ -7,6 +7,7 @@
     engagement-manager import nxc  FILE  --engagement NAME
     engagement-manager import mimikatz FILE --engagement NAME [--from HOST]   (HOST = box it was dumped on)
     engagement-manager import netstat  FILE --engagement NAME [--from HOST] [--add-peers]   (HOST = box it ran on)
+    engagement-manager import gobuster FILE --engagement NAME [--url URL]   (URL needed for a -o results file)
     engagement-manager where           print data directory and db path
 
 All data lives in a local SQLite file; nothing is sent anywhere.
@@ -20,7 +21,14 @@ from sqlmodel import Session, select
 
 from .config import get_config
 from .database import engine, init_db
-from .ingest import decode_text, import_mimikatz, import_netstat, import_nmap, import_nxc
+from .ingest import (
+    decode_text,
+    import_gobuster,
+    import_mimikatz,
+    import_netstat,
+    import_nmap,
+    import_nxc,
+)
 from .models import Engagement, Host
 
 
@@ -67,6 +75,8 @@ def cmd_import(args: argparse.Namespace) -> int:
             return 1
         if args.tool == "netstat":
             record = import_netstat(session, eng.id, raw, args.file, vantage_id, args.add_peers)
+        elif args.tool == "gobuster":
+            record = import_gobuster(session, eng.id, raw, args.file, vantage_id, args.url)
         else:
             importer = {"nmap": import_nmap, "nxc": import_nxc, "mimikatz": import_mimikatz}[args.tool]
             record = importer(session, eng.id, raw, args.file, vantage_id)
@@ -119,10 +129,12 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--no-open", dest="open", action="store_false", help="do not open a browser")
     serve.set_defaults(func=cmd_serve, open=True)
 
-    imp = sub.add_parser("import", help="import an nmap XML, nxc, mimikatz or netstat output file")
-    imp.add_argument("tool", choices=["nmap", "nxc", "mimikatz", "netstat"])
+    imp = sub.add_parser("import", help="import an nmap XML, nxc, mimikatz, netstat or gobuster output file")
+    imp.add_argument("tool", choices=["nmap", "nxc", "mimikatz", "netstat", "gobuster"])
     imp.add_argument("--add-peers", action="store_true",
                      help="netstat: also add hosts it has connections with, as reachable through it")
+    imp.add_argument("--url", default=None,
+                     help="gobuster: the target URL, for a -o results file with no '[+] Url:' banner")
     imp.add_argument("file")
     imp.add_argument("-e", "--engagement", required=True, help="engagement name (created if new)")
     imp.add_argument(

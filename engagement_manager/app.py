@@ -26,6 +26,7 @@ from .ingest import (
     import_groups,
     import_ldap_query,
     decode_text,
+    import_gobuster,
     import_mimikatz,
     import_netstat,
     import_nmap,
@@ -55,6 +56,7 @@ from .models import (
     SecretType,
     Service,
     Severity,
+    WebPath,
 )
 
 BASE_DIR = Path(__file__).parent
@@ -741,6 +743,16 @@ def delete_service(service_id: int, session: Session = Depends(get_session)):
     host_id = svc.host_id if svc else None
     if svc:
         session.delete(svc)
+        session.commit()
+    return RedirectResponse(f"/hosts/{host_id}" if host_id else "/hosts", status_code=303)
+
+
+@app.post("/webpaths/{path_id}/delete")
+def delete_web_path(path_id: int, session: Session = Depends(get_session)):
+    wp = session.get(WebPath, path_id)
+    host_id = wp.host_id if wp else None
+    if wp:
+        session.delete(wp)
         session.commit()
     return RedirectResponse(f"/hosts/{host_id}" if host_id else "/hosts", status_code=303)
 
@@ -2138,6 +2150,7 @@ async def upload_scan(
     files: list[UploadFile] = File(...),
     vantage: str = Form(""),
     add_peers: str = Form(""),
+    target_url: str = Form(""),
     session: Session = Depends(get_session),
 ):
     active = _active_engagement(request, session)
@@ -2147,6 +2160,7 @@ async def upload_scan(
         "nxc": import_nxc,
         "mimikatz": import_mimikatz,
         "netstat": lambda s, e, raw, name, host_id: import_netstat(s, e, raw, name, host_id, bool(add_peers)),
+        "gobuster": lambda s, e, raw, name, host_id: import_gobuster(s, e, raw, name, host_id, target_url),
     }
     if active and tool in importers:
         eng_id = active.id

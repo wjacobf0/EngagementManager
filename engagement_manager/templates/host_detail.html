@@ -398,6 +398,36 @@
 </dialog>
 {% endfor %}
 
+{% if host.web_paths %}
+<div class="card">
+  <div class="card-head">
+    <h3>Web paths</h3>
+    <span class="muted small">from gobuster imports on the Scan Imports page</span>
+  </div>
+  {% for base_url, paths in host.web_paths | sort(attribute='path') | groupby('base_url') %}
+  <h4 class="mono">{{ base_url }} <span class="muted small">({{ paths|length }} path{{ "s" if paths|length != 1 }})</span></h4>
+  <table>
+    <thead><tr><th>Path</th><th>Status</th><th>Size</th><th>Redirects to</th><th></th></tr></thead>
+    <tbody>
+      {% for w in paths %}
+      <tr>
+        <td class="mono break"><a href="{{ base_url }}{{ w.path }}" target="_blank" rel="noopener noreferrer">{{ w.path }}</a></td>
+        <td class="mono">{{ w.status or "—" }}</td>
+        <td class="mono">{{ w.size if w.size is not none else "—" }}</td>
+        <td class="mono break muted">{{ w.redirect or "—" }}</td>
+        <td class="right nowrap">
+          <form method="post" action="/webpaths/{{ w.id }}/delete" onsubmit="return confirm('Delete path {{ w.path }}?')">
+            <button class="danger small" type="submit">Delete</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endfor %}
+</div>
+{% endif %}
+
 <div class="card">
   <div class="card-head">
     <h3>Credentials proven here</h3>
