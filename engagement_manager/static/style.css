@@ -143,6 +143,12 @@ details.checks ul.exploit-list li { border-left-style:dashed; }
 .exploit-cmds:empty { display:none; }
 .exploit-refs { margin-top:4px; }
 .exploit-cmds code.cmd { font-size:11px; padding:2px 6px; white-space:normal; word-break:break-all; }
+form.check-upload { margin-top:10px; padding-top:8px; border-top:1px dashed var(--border);
+  display:flex; flex-direction:column; gap:6px; }
+form.check-upload textarea { width:100%; font-family:var(--mono,monospace); font-size:12px; resize:vertical; }
+.check-upload-actions { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+.check-cleared { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+.check-cleared .inline-form { display:inline; margin:0; }
 .badge.gap { background:rgba(210,153,34,.15); color:var(--amber); }
 .badge.partial { background:var(--panel-2); color:var(--muted); }
 

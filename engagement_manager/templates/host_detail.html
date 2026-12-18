@@ -278,7 +278,7 @@
 </dialog>
 {% endfor %}
 
-<div class="card">
+<div class="card" id="ports">
   <div class="card-head">
     <h3>Open ports / services</h3>
     <button type="button" onclick="emShow('add-service')">+ Add port</button>
@@ -337,14 +337,38 @@
       </tr>
       {% endfor %}
       {% for g in exploit_checks(s.port, s.protocol, s.service_name, s.product, s.version, s.banner, host.ip) %}
+      {% set cr = resolved_checks.get(g.key) %}
+      {% if cr and cr.outcome == 'negative' %}
       <tr class="exploit-row">
         <td></td>
         <td colspan="6">
-          <details class="exploits checks">
+          <div class="muted small check-cleared">
+            {{ g.label }} check cleared — {{ cr.detail or "no access" }}.
+            <form method="post" action="/hosts/{{ host.id }}/checks/{{ g.key }}/clear" class="inline-form">
+              <button class="link small" type="submit">restore check</button>
+            </form>
+          </div>
+        </td>
+      </tr>
+      {% else %}
+      <tr class="exploit-row">
+        <td></td>
+        <td colspan="6">
+          <details class="exploits checks"{% if cr and cr.outcome == 'confirmed' %} open{% endif %}>
             <summary>
+              {% if cr and cr.outcome == 'confirmed' %}
+              <span class="badge sev-high">confirmed</span>
+              {% else %}
               <span class="badge check">{{ g.checks|length }} to check</span>
+              {% endif %}
               <b>{{ g.label }}</b>
+              {% if cr and cr.outcome == 'confirmed' %}
+              <span class="muted small">· anonymous login works{% if cr.detail %}: <span class="mono">{{ cr.detail }}</span>{% endif %}</span>
+              {% elif cr and cr.outcome == 'unknown' %}
+              <span class="muted small">· uploaded result was inconclusive — {{ cr.detail }}</span>
+              {% else %}
               <span class="muted small" title="The scan doesn't show a version or OS build, so these can't be confirmed or ruled out yet.">· not confirmed, needs more scan info</span>
+              {% endif %}
               {% for c in g.identify %}<code class="cmd">{{ g.fill(c) }}</code>{% endfor %}
             </summary>
             <ul class="exploit-list">
@@ -363,9 +387,21 @@
               </li>
               {% endfor %}
             </ul>
+            {% if g.uploadable %}
+            <form class="check-upload" method="post" action="/hosts/{{ host.id }}/checks/{{ g.key }}" enctype="multipart/form-data">
+              <div class="muted small">Run a command above, then paste its output (or attach the saved file) to record the result. A refusal (530 / access denied) clears this check; a success (230) marks it confirmed.</div>
+              <textarea name="output" rows="3" placeholder="Paste ftp / curl / nmap ftp-anon output here"></textarea>
+              <div class="check-upload-actions">
+                <input type="file" name="file">
+                <button class="small" type="submit">Upload result</button>
+                {% if cr %}<button class="link small" type="submit" formaction="/hosts/{{ host.id }}/checks/{{ g.key }}/clear">Clear</button>{% endif %}
+              </div>
+            </form>
+            {% endif %}
           </details>
         </td>
       </tr>
+      {% endif %}
       {% endfor %}
       {% else %}
       <tr><td colspan="7" class="muted">No open ports recorded. Use “+ Add port” or import an nmap scan.</td></tr>

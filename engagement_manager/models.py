@@ -150,6 +150,10 @@ class Host(SQLModel, table=True):
         back_populates="host",
         sa_relationship_kwargs={"cascade": "all, delete-orphan"},
     )
+    check_results: list["CheckResult"] = Relationship(
+        back_populates="host",
+        sa_relationship_kwargs={"cascade": "all, delete-orphan"},
+    )
 
 
 # Port states that mean "something answers here". nmap's closed / filtered
@@ -295,6 +299,32 @@ class Evidence(SQLModel, table=True):
     created_at: datetime = Field(default_factory=_utcnow)
 
     host: Optional["Host"] = Relationship(back_populates="evidence")
+
+
+class CheckResult(SQLModel, table=True):
+    """The recorded outcome of a service check (e.g. FTP anonymous login).
+
+    The service "checks" on the host page (the orange "N to check" flags) are
+    computed live from the open ports, so without a stored result they reappear
+    on every visit. Uploading the output of a check's command resolves it:
+
+      * ``negative``  -- the check failed (anonymous login refused, host
+        unreachable). The flag is retired so it stops nagging.
+      * ``confirmed`` -- the check succeeded; kept as a real lead, highlighted.
+      * ``unknown``   -- the output was inconclusive; the flag stays with a note.
+
+    One result is kept per (host, check_key); re-uploading replaces it, and a
+    "clear" restores the live flag.
+    """
+    id: Optional[int] = Field(default=None, primary_key=True)
+    host_id: int = Field(foreign_key="host.id", index=True)
+    check_key: str = Field(index=True)       # CheckGroup key, e.g. "ftp"
+    outcome: str = Field(default="unknown")  # confirmed | negative | unknown
+    detail: Optional[str] = None             # the output line the verdict came from
+    raw: Optional[str] = None                # the uploaded output (capped)
+    created_at: datetime = Field(default_factory=_utcnow)
+
+    host: Optional["Host"] = Relationship(back_populates="check_results")
 
 
 class ReachMethod(str, Enum):

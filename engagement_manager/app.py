@@ -20,6 +20,7 @@ from sqlmodel import Session, select
 from .crypto import decrypt_secret, encrypt_secret
 from .known_exploits import exploit_checks, known_exploits
 from .known_ports import known_apps
+from .parsers.ftp_anon import parse_ftp_anon
 from .parsers.kirbi import read_kirbi
 from .database import get_session, init_db
 from .ingest import (
@@ -38,6 +39,7 @@ from .models import (
     _utcnow,
     OPEN_PORT_STATES,
     AccessLevel,
+    CheckResult,
     Credential,
     CredentialSource,
     DomainUser,
@@ -268,6 +270,7 @@ def host_detail(host_id: int, request: Request, session: Session = Depends(get_s
             session,
             host=host,
             cred_rows=cred_rows,
+            resolved_checks={cr.check_key: cr for cr in host.check_results},
             host_tickets=_tickets_for_host(session, host),
             secret_types=list(SecretType),
             access_levels=list(AccessLevel),
@@ -755,6 +758,74 @@ def delete_web_path(path_id: int, session: Session = Depends(get_session)):
         session.delete(wp)
         session.commit()
     return RedirectResponse(f"/hosts/{host_id}" if host_id else "/hosts", status_code=303)
+
+
+# --------------------------------------------------------------------------- #
+# Service-check results: record the outcome of a check (e.g. FTP anon login)
+# so a negative result retires its "to check" flag on the host page.
+# --------------------------------------------------------------------------- #
+# A check_key -> parser for the output of that check's command. Only keys here
+# accept an uploaded result; unknown keys are ignored.
+CHECK_PARSERS = {"ftp": parse_ftp_anon}
+
+
+@app.post("/hosts/{host_id}/checks/{check_key}")
+async def upload_check_result(
+    host_id: int,
+    check_key: str,
+    output: str = Form(""),
+    file: Optional[UploadFile] = File(None),
+    session: Session = Depends(get_session),
+):
+    """Store the parsed outcome of a service check from its command output.
+
+    Accepts pasted text, an attached file, or both. A 'negative' verdict hides
+    the check's flag; 'confirmed' keeps it as a highlighted lead; 'unknown'
+    leaves it in place with a note. One result is kept per (host, check_key).
+    """
+    host = session.get(Host, host_id)
+    if not host:
+        return RedirectResponse("/hosts", status_code=303)
+    parser = CHECK_PARSERS.get(check_key)
+    text = (output or "").strip()
+    if file is not None and file.filename:
+        try:
+            uploaded = decode_text(await file.read())
+            text = (text + "\n" + uploaded).strip() if text else uploaded.strip()
+        except Exception:  # noqa: BLE001 - a bad upload shouldn't 500 the page
+            pass
+    if parser and text:
+        verdict = parser(text)
+        existing = session.exec(
+            select(CheckResult).where(
+                CheckResult.host_id == host_id,
+                CheckResult.check_key == check_key,
+            )
+        ).first()
+        cr = existing or CheckResult(host_id=host_id, check_key=check_key)
+        cr.outcome = verdict["outcome"]
+        cr.detail = verdict.get("detail")
+        cr.raw = text[:20000]  # cap the stored copy; the verdict is what matters
+        cr.created_at = _utcnow()
+        session.add(cr)
+        session.commit()
+    return RedirectResponse(f"/hosts/{host_id}#ports", status_code=303)
+
+
+@app.post("/hosts/{host_id}/checks/{check_key}/clear")
+def clear_check_result(
+    host_id: int, check_key: str, session: Session = Depends(get_session)
+):
+    """Drop a stored check result, bringing the live "to check" flag back."""
+    for cr in session.exec(
+        select(CheckResult).where(
+            CheckResult.host_id == host_id,
+            CheckResult.check_key == check_key,
+        )
+    ).all():
+        session.delete(cr)
+    session.commit()
+    return RedirectResponse(f"/hosts/{host_id}#ports", status_code=303)
 
 
 # --------------------------------------------------------------------------- #
