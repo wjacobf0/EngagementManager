@@ -79,7 +79,7 @@ details.script .code, details.script form { margin:0 12px 12px; }
 .code { background:var(--bg); border:1px solid var(--border); border-radius:6px; padding:10px; max-height:320px; overflow:auto; }
 
 /* Modal */
-dialog.modal { width:min(620px,92vw); border:1px solid var(--border); border-radius:12px;
+dialog.modal { width:min(720px,92vw); max-height:90vh; overflow:auto; border:1px solid var(--border); border-radius:12px;
   background:var(--panel); color:var(--text); padding:20px; }
 dialog.modal::backdrop { background:rgba(0,0,0,.55); }
 .modal-head { display:flex; align-items:center; justify-content:space-between; margin-bottom:14px; }
