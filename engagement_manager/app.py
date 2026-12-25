@@ -25,6 +25,7 @@ from .known_exploits import exploit_checks, known_exploits
 from .known_ports import known_apps
 from .parsers.ftp_anon import parse_ftp_anon
 from .parsers.kirbi import read_kirbi
+from .parsers.ntds import EMPTY_NT
 from .database import get_session, init_db
 from .ingest import (
     import_bloodhound,
@@ -1580,7 +1581,13 @@ def _nxc_pairs(creds: list[Credential]) -> dict[str, list[tuple[str, str]]]:
             continue
         secret = _decrypt_or_none(c.secret_encrypted)
         if secret and c.secret_type in _HASH_SECRET_TYPES:
-            _add(hashes, seen_hash, uname, secret.strip().lower())
+            h = secret.strip().lower()
+            _add(hashes, seen_hash, uname, h)
+            # An all-31d6 NT hash is a blank password: also emit a user:'' pair so
+            # --no-bruteforce tests the empty password, not just pass-the-hash.
+            if h == EMPTY_NT and (uname, "") not in seen_pw:
+                seen_pw.add((uname, ""))
+                passwords.append((uname, ""))
         elif c.secret_type in _PASSWORD_SECRET_TYPES:
             _add(passwords, seen_pw, uname, secret)
         _add(passwords, seen_pw, uname, _decrypt_or_none(c.cracked_encrypted))
@@ -1625,6 +1632,11 @@ def _nxc_wordlists(creds: list[Credential]) -> dict[str, list[str]]:
             if h and h not in seen_hash:
                 seen_hash.add(h)
                 hashes.append(h)
+            # An all-31d6 NT hash is a blank password: also spray it with -p ''
+            # (the empty line). _add_password skips "" as falsy, so add it here.
+            if h == EMPTY_NT and "" not in seen_pw:
+                seen_pw.add("")
+                passwords.append("")
         elif c.secret_type in _PASSWORD_SECRET_TYPES:
             _add_password(secret)
         _add_password(_decrypt_or_none(c.cracked_encrypted))
@@ -1726,9 +1738,14 @@ def credentials_page(request: Request, session: Session = Depends(get_session)):
                     cracked = "<decrypt error>"
             # Protocols this credential has been used over, from its host links.
             protos = sorted({hc.proto for hc in c.host_credentials if hc.proto})
+            blank_pw = (
+                (secret or "").lower() == EMPTY_NT
+                and c.secret_type in _HASH_SECRET_TYPES
+            )
             rows.append(
                 {"c": c, "secret": secret, "cracked": cracked,
                  "protos": ", ".join(protos) or "—",
+                 "blank_pw": blank_pw,
                  "is_ticket": bool(c.ticket_filename),
                  "analysis": _analyze_ticket(c.ticket_filename, _ticket_bytes(c)) if c.ticket_filename else None}
             )
