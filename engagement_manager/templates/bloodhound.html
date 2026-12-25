@@ -1,0 +1,171 @@
+{% extends "base.html" %}
+
+{% macro users_cell(users, principal_name) %}
+  {% if users %}
+    <div class="protos">
+      {% for u in users %}<span class="badge gap" title="Effective user this control reaches">{{ u }}</span>{% endfor %}
+    </div>
+  {% else %}
+    <span class="muted" title="No user accounts resolve from this principal in the collection">—</span>
+  {% endif %}
+{% endmacro %}
+
+{% block body %}
+<div class="topbar">
+  <h1>BloodHound</h1>
+  <span class="muted small">Who can control what — ACLs inverted from a SharpHound collection.</span>
+  {% if active %}<div class="right nowrap">
+    <button type="button" onclick="emShow('upload-bh')">Import collection</button>
+    {% if total %}
+    <form method="post" action="/bloodhound/clear" style="display:inline"
+          onsubmit="return confirm('Clear all {{ total }} BloodHound finding(s) for this engagement?')">
+      <button class="danger" type="submit">Clear</button>
+    </form>
+    {% endif %}
+  </div>{% endif %}
+</div>
+
+{% if active %}
+{% if notice %}<div class="card"><span class="muted small">{{ notice }}</span></div>{% endif %}
+{% if error %}<div class="card error">{{ error }}</div>{% endif %}
+
+<dialog id="upload-bh" class="modal">
+  <div class="modal-head">
+    <h3>Import BloodHound collection</h3>
+    <button type="button" class="icon" onclick="emClose('upload-bh')" aria-label="Close">✕</button>
+  </div>
+  <form method="post" action="/bloodhound/upload" enctype="multipart/form-data">
+    <p class="muted small">
+      Upload the <span class="mono">.zip</span> a SharpHound / BloodHound CE
+      collection produces (a single exported <span class="mono">.json</span>
+      works too). Every object's ACL is inverted into "<em>who can do what to
+      whom</em>" edges, and each holder is expanded through group membership to
+      the real user accounts it reaches. A collection is a point-in-time
+      snapshot, so importing <b>replaces</b> the current findings.
+    </p>
+    <pre class="mono muted wrap code">SharpHound.exe -c All
+# or, from Linux:
+bloodhound-python -c All -u user -p pass -d corp.local -ns 10.0.0.10</pre>
+    <div class="field">
+      <label>Collection file(s)</label>
+      <input type="file" name="files" accept=".zip,.json,application/zip,application/json" multiple required />
+    </div>
+    <div class="modal-actions">
+      <button type="button" class="secondary" onclick="emClose('upload-bh')">Cancel</button>
+      <button type="submit">Import</button>
+    </div>
+  </form>
+</dialog>
+
+{% if not total %}
+  <div class="card muted">
+    No BloodHound data yet. Click <b>Import collection</b> and upload a
+    SharpHound <span class="mono">.zip</span> to see which principals can add
+    themselves to groups or edit other objects.
+  </div>
+{% else %}
+
+<div class="card">
+  <div class="row">
+    <div class="field grow">
+      <label>Collection</label>
+      <div>
+        <span class="mono">{{ meta.domain or "—" }}</span>
+        <span class="muted small">· {{ meta.source_file or "uploaded" }}</span>
+      </div>
+    </div>
+    <div class="field">
+      <label>Control edges</label>
+      <div><b>{{ notable }}</b> notable <span class="muted small">of {{ total }} total ({{ hidden }} held by built-in admins)</span></div>
+    </div>
+  </div>
+</div>
+
+<!-- The direct answer to the two questions, counting only non-privileged holders. -->
+<div class="card">
+  <h3>Can any user add themselves to a domain group?</h3>
+  {% if users_add %}
+    <p class="muted small">These user accounts can add an arbitrary member — themselves included — to at least one group (see the table below for which group):</p>
+    <div class="protos">{% for u in users_add %}<span class="badge admin">{{ u }}</span>{% endfor %}</div>
+  {% else %}
+    <p class="muted">No non-privileged user holds add-member rights over any group in this collection. Add-to-group control belongs only to built-in admin groups{% if hidden %} (switch to <a href="/bloodhound?scope=all">all edges</a> to see them){% endif %}.</p>
+  {% endif %}
+
+  <h3 style="margin-top:16px">Can any user edit other objects?</h3>
+  {% if users_edit %}
+    <p class="muted small">These user accounts can modify, reset, take over, or DCSync at least one other object (see the table below for which object):</p>
+    <div class="protos">{% for u in users_edit %}<span class="badge admin">{{ u }}</span>{% endfor %}</div>
+  {% else %}
+    <p class="muted">No non-privileged user holds object-edit rights in this collection. Such control belongs only to built-in admin groups{% if hidden %} (switch to <a href="/bloodhound?scope=all">all edges</a> to see them){% endif %}.</p>
+  {% endif %}
+</div>
+
+<div class="topbar">
+  <span class="muted small">
+    Showing {{ "all control edges, including built-in admins" if show_all else "notable edges — holders that are not built-in tier-0 admins" }}.
+  </span>
+  <div class="right nowrap">
+    <a class="small" href="/bloodhound" {{ 'style=font-weight:700' if not show_all else '' }}>Notable only</a>
+    <span class="muted">·</span>
+    <a class="small" href="/bloodhound?scope=all" {{ 'style=font-weight:700' if show_all else '' }}>All edges</a>
+  </div>
+</div>
+
+<div class="card">
+  <h3>Add to a group <span class="muted small">({{ add_to_group | length }})</span></h3>
+  <div class="table-wrap">
+  <table class="domusers">
+    <thead>
+      <tr><th>Principal</th><th>Type</th><th>Effective users</th><th>Right</th><th>Lets them</th><th>Target group</th><th>Inherited</th></tr>
+    </thead>
+    <tbody>
+      {% for r in add_to_group %}
+      <tr>
+        <td class="mono">{{ r.f.principal_name }}{% if r.f.default_privileged %} <span class="badge admin" title="Built-in tier-0 admin — expected to hold this">built-in</span>{% endif %}</td>
+        <td class="muted small">{{ r.f.principal_type or "—" }}</td>
+        <td>{{ users_cell(r.users, r.f.principal_name) }}</td>
+        <td><span class="badge gap">{{ r.f.right }}</span></td>
+        <td class="muted wrap small">{{ r.f.impact }}</td>
+        <td class="mono"><b>{{ r.f.target_name }}</b></td>
+        <td class="center muted small">{{ "inherited" if r.f.inherited else "direct" }}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="7" class="muted">No {{ "" if show_all else "notable " }}add-to-group control edges.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</div>
+
+<div class="card">
+  <h3>Edit other objects <span class="muted small">({{ edit_object | length }})</span></h3>
+  <div class="table-wrap">
+  <table class="domusers">
+    <thead>
+      <tr><th>Principal</th><th>Type</th><th>Effective users</th><th>Right</th><th>Lets them</th><th>Target object</th><th>Object type</th><th>Inherited</th></tr>
+    </thead>
+    <tbody>
+      {% for r in edit_object %}
+      <tr>
+        <td class="mono">{{ r.f.principal_name }}{% if r.f.default_privileged %} <span class="badge admin" title="Built-in tier-0 admin — expected to hold this">built-in</span>{% endif %}</td>
+        <td class="muted small">{{ r.f.principal_type or "—" }}</td>
+        <td>{{ users_cell(r.users, r.f.principal_name) }}</td>
+        <td><span class="badge gap">{{ r.f.right }}</span></td>
+        <td class="muted wrap small">{{ r.f.impact }}</td>
+        <td class="mono"><b>{{ r.f.target_name }}</b></td>
+        <td class="muted small">{{ r.f.target_type or "—" }}</td>
+        <td class="center muted small">{{ "inherited" if r.f.inherited else "direct" }}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="8" class="muted">No {{ "" if show_all else "notable " }}object-edit control edges.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</div>
+
+{% endif %}
+{% else %}
+<div class="card muted">Create an engagement to import a BloodHound collection.</div>
+{% endif %}
+{% endblock %}

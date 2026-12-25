@@ -1,0 +1,57 @@
+{# Shared Kerberos-ticket detail modal, used on the Credentials and Host pages.
+   `cred` is the Credential row; `a` is the analysis dict from _analyze_ticket. #}
+{% macro ticket_modal(cred, a) %}
+<dialog id="ticket-{{ cred.id }}" class="modal">
+  <div class="modal-head">
+    <h3>Kerberos ticket · {{ a.type }}</h3>
+    <button type="button" class="icon" onclick="emClose('ticket-{{ cred.id }}')" aria-label="Close">✕</button>
+  </div>
+
+  <div class="field"><label>{{ a.type_name }}</label><div class="muted small">{{ a.type_desc }}</div></div>
+  <div class="field"><label>Principal</label>
+    <div class="mono">{% if cred.domain %}{{ cred.domain }}\{% endif %}{{ a.principal }}{% if a.is_machine %} <span class="muted small">(machine account)</span>{% endif %}</div>
+  </div>
+  {% if a.service %}<div class="field"><label>Service (SPN)</label><div class="mono">{{ a.service }}</div></div>{% endif %}
+  {% if a.service_use %}<div class="field"><label>What “{{ a.service_class }}” is for</label><div class="muted small">{{ a.service_use }}</div></div>{% endif %}
+  <div class="field"><label>Captured from</label><div>{{ a.session }}</div></div>
+  {% if a.end %}
+  <div class="field"><label>Valid</label>
+    <div class="mono small">
+      {% if a.start %}{{ a.start.strftime('%Y-%m-%d %H:%M') }} → {% endif %}{{ a.end.strftime('%Y-%m-%d %H:%M') }} UTC
+      {% if a.expired %}<span class="badge down">expired</span>{% else %}<span class="badge alive">valid</span>{% endif %}
+    </div>
+    {% if a.renew_till %}<div class="muted small">Renewable until {{ a.renew_till.strftime('%Y-%m-%d %H:%M') }} UTC{% if a.expired and a.renewable %}: renew it (Rubeus renew) to use it again{% endif %}.</div>{% endif %}
+    {% if a.etype %}<div class="muted small">Ticket encrypted with {{ a.etype }}.</div>{% endif %}
+  </div>
+  {% endif %}
+  {% if a.flags %}
+  <div class="field"><label>Ticket flags</label>
+    <div class="protos">{% for f in a.flags %}<span class="proto">{{ f }}</span>{% endfor %}</div>
+  </div>
+  {% endif %}
+  <div class="field"><label>Apparent access</label><div>{{ a.access }}</div></div>
+
+  {% if a.usage %}
+  <div class="field"><label>How to use it</label>
+    <div class="muted small">Load the ticket, then run the command for its type. Fill in anything in &lt;angle brackets&gt;.</div>
+    {% for step in a.usage %}
+    <div class="muted small" style="margin-top:8px">{{ loop.index }}. {{ step.label }}</div>
+    <pre class="mono wrap code">{{ step.cmd }}</pre>
+    {% endfor %}
+  </div>
+  {% endif %}
+
+  {% if a.techniques %}
+  <div class="field"><label>Relevant techniques</label>
+    <ul class="muted small">
+      {% for t in a.techniques %}<li><b>{{ t.name }}</b> — {{ t.note }}</li>{% endfor %}
+    </ul>
+  </div>
+  {% endif %}
+
+  <div class="modal-actions">
+    <a class="link small" href="/credentials/{{ cred.id }}/ticket">Download .kirbi</a>
+    <button type="button" class="secondary" onclick="emClose('ticket-{{ cred.id }}')">Close</button>
+  </div>
+</dialog>
+{% endmacro %}
