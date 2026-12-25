@@ -94,7 +94,12 @@
         <option value="">Unknown / not listed</option>
         {% for h in hosts %}<option value="{{ h.id }}">{{ h.hostname or h.ip }}{% if h.hostname %} ({{ h.ip }}){% endif %}</option>{% endfor %}
       </select>
-      <span class="muted small">The domain controller you dumped NTDS.dit from. Named in each credential's notes; not treated as a pivot.</span>
+      <span class="muted small">The domain controller you dumped NTDS.dit from. Its AD domain is stamped on the accounts (the dump carries none). Named in each credential's notes; not treated as a pivot.</span>
+    </div>
+    <div class="field">
+      <label>Domain (optional)</label>
+      <input name="domain" placeholder="medtech.com" />
+      <span class="muted small">Stamped on every account the dump lists (its lines carry no domain). Leave blank to use the “Dumped on” DC's domain.</span>
     </div>
     <div class="modal-actions">
       <button type="button" class="secondary" onclick="emClose('import-scan')">Cancel</button>

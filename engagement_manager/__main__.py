@@ -6,7 +6,7 @@
     engagement-manager import nmap FILE  --engagement NAME
     engagement-manager import nxc  FILE  --engagement NAME
     engagement-manager import mimikatz FILE --engagement NAME [--from HOST]   (HOST = box it was dumped on)
-    engagement-manager import ntds     FILE --engagement NAME [--from HOST]   (HOST = DC it was dumped on)
+    engagement-manager import ntds     FILE --engagement NAME [--from HOST] [--domain DOMAIN]   (HOST = DC it was dumped on)
     engagement-manager import linpeas  FILE --engagement NAME [--from HOST]   (HOST = box it ran on)
     engagement-manager import winpeas  FILE --engagement NAME [--from HOST]   (HOST = box it ran on)
     engagement-manager import netstat  FILE --engagement NAME [--from HOST] [--add-peers]   (HOST = box it ran on)
@@ -83,6 +83,8 @@ def cmd_import(args: argparse.Namespace) -> int:
             record = import_netstat(session, eng.id, raw, args.file, vantage_id, args.add_peers)
         elif args.tool == "gobuster":
             record = import_gobuster(session, eng.id, raw, args.file, vantage_id, args.url)
+        elif args.tool == "ntds":
+            record = import_ntds(session, eng.id, raw, args.file, vantage_id, args.domain)
         else:
             importer = {
                 "nmap": import_nmap, "nxc": import_nxc,
@@ -145,6 +147,8 @@ def build_parser() -> argparse.ArgumentParser:
                      help="netstat: also add hosts it has connections with, as reachable through it")
     imp.add_argument("--url", default=None,
                      help="gobuster: the target URL, for a -o results file with no '[+] Url:' banner")
+    imp.add_argument("--domain", default=None,
+                     help="ntds: AD domain to stamp on the accounts (defaults to the --from DC's domain)")
     imp.add_argument("file")
     imp.add_argument("-e", "--engagement", required=True, help="engagement name (created if new)")
     imp.add_argument(

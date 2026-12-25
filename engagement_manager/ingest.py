@@ -614,6 +614,7 @@ def import_ntds(
     raw: str,
     filename: str | None = None,
     source_host_id: int | None = None,
+    default_domain: str | None = None,
 ) -> ScanImport:
     """Store the NT hashes from an NTDS dump as credentials.
 
@@ -628,12 +629,25 @@ def import_ntds(
     `source_host_id` is the DC the dump was taken on. It is recorded on the
     import and named in each credential's notes; it is not a pivot, so no reach
     edge is added.
+
+    The lines of an NTDS.dit dump are bare ``sAMAccountName``s with no domain,
+    yet the dump *is* the domain's account database, so every account belongs to
+    the DC's AD domain. That domain is stamped onto each account — taken from
+    `default_domain` when given, else from the DC's (`source_host_id`) stored
+    domain — so the credentials carry the right domain and merge with accounts
+    captured under it elsewhere. A line that already carries an explicit
+    ``DOMAIN\\`` prefix keeps its own.
     """
     entries = parse_ntds(raw)
     host = session.get(Host, source_host_id) if source_host_id else None
     if host is not None and host.engagement_id != engagement_id:
         host = None
     where = f" on {host.hostname or host.ip}" if host else ""
+    domain = (default_domain or "").strip() or (host.domain if host else None)
+    if domain:
+        for e in entries:
+            if not e.domain:
+                e.domain = domain
 
     added = updated = known = 0
     disabled = machines = empty_pw = 0
@@ -726,8 +740,9 @@ def import_ntds(
         bits.append(f"{disabled} disabled")
     if empty_pw:
         bits.append(f"{empty_pw} with a blank password")
+    scope = f" ({domain})" if domain else ""
     summary = (
-        f"NTDS dump{where}: " + ", ".join(bits) + "; "
+        f"NTDS dump{where}{scope}: " + ", ".join(bits) + "; "
         f"{added} new credential(s), {updated} updated, {known} already known."
     )
     record = ScanImport(

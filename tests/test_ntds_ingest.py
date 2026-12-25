@@ -13,6 +13,7 @@ from engagement_manager.models import (
     Credential,
     CredentialSource,
     Engagement,
+    Host,
     SecretType,
 )
 
@@ -38,14 +39,18 @@ def _engagement(name: str) -> Engagement:
         return eng
 
 
-def _creds(eng_id: int) -> dict[str, Credential]:
+def _creds_all(eng_id: int) -> list[Credential]:
     with Session(engine) as session:
         rows = session.exec(
             select(Credential).where(Credential.engagement_id == eng_id)
         ).all()
         for c in rows:
             session.expunge(c)
-        return {c.username: c for c in rows}
+        return list(rows)
+
+
+def _creds(eng_id: int) -> dict[str, Credential]:
+    return {c.username: c for c in _creds_all(eng_id)}
 
 
 def test_first_import_creates_pth_credentials():
@@ -112,6 +117,66 @@ def test_promotes_over_a_weaker_dcc2():
     assert decrypt_secret(joe.secret_encrypted) == JOE_NT
     # The DCC2 isn't lost — it stays in the notes.
     assert "cd21be418f01f5591ac8df1fdeaa54b6" in (joe.notes or "")
+
+
+def test_explicit_domain_is_stamped_on_bare_accounts():
+    eng = _engagement("ntds-domain-explicit")
+    with Session(engine) as session:
+        record = import_ntds(session, eng.id, NTDS, "dc01.ntds", default_domain="medtech.com")
+    creds = _creds(eng.id)
+    assert creds, "expected credentials"
+    assert all(c.domain == "medtech.com" for c in creds.values())
+    assert "(medtech.com)" in record.summary
+
+
+def test_domain_inherited_from_the_dumped_on_dc():
+    """With no explicit domain, the accounts inherit the source DC's domain."""
+    eng = _engagement("ntds-domain-from-host")
+    with Session(engine) as session:
+        dc = Host(
+            engagement_id=eng.id, ip="172.16.156.10", hostname="DC01", domain="medtech.com"
+        )
+        session.add(dc)
+        session.commit()
+        session.refresh(dc)
+        dc_id = dc.id
+    with Session(engine) as session:
+        import_ntds(session, eng.id, NTDS, "dc01.ntds", source_host_id=dc_id)
+    assert _creds(eng.id)["joe"].domain == "medtech.com"
+
+
+def test_explicit_prefix_wins_over_default_domain():
+    """A line that already carries a DOMAIN\\ prefix keeps its own domain."""
+    eng = _engagement("ntds-prefix-wins")
+    raw = "OTHER\\svc:1300:aad3b435b51404eeaad3b435b51404ee:08d7a47a6f9f66b97b1bae4178747494:::\n"
+    with Session(engine) as session:
+        import_ntds(session, eng.id, raw, "x.ntds", default_domain="medtech.com")
+    assert _creds(eng.id)["svc"].domain == "OTHER"
+
+
+def test_stamped_domain_merges_with_an_account_known_under_it():
+    """A credential already stored under the domain is matched, not duplicated."""
+    eng = _engagement("ntds-domain-merge")
+    with Session(engine) as session:
+        session.add(Credential(
+            engagement_id=eng.id,
+            domain="medtech.com",
+            username="joe",
+            secret_encrypted=encrypt_secret("Summer2026!"),
+            secret_type=SecretType.password,
+            source=CredentialSource.nxc,
+        ))
+        session.commit()
+    with Session(engine) as session:
+        import_ntds(session, eng.id, NTDS, "dc01.ntds", default_domain="medtech.com")
+
+    joes = [c for c in _creds_all(eng.id) if c.username == "joe"]
+    assert len(joes) == 1  # merged onto the existing domain account, no duplicate
+    joe = joes[0]
+    # The NT hash is promoted over the plaintext, which is kept as the cracked value.
+    assert joe.secret_type == SecretType.nt_hash
+    assert decrypt_secret(joe.secret_encrypted) == JOE_NT
+    assert joe.cracked_encrypted and decrypt_secret(joe.cracked_encrypted) == "Summer2026!"
 
 
 def test_keeps_a_differing_nt_hash_in_notes():

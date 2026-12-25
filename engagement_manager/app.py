@@ -2312,6 +2312,7 @@ async def upload_scan(
     vantage: str = Form(""),
     add_peers: str = Form(""),
     target_url: str = Form(""),
+    domain: str = Form(""),
     session: Session = Depends(get_session),
 ):
     active = _active_engagement(request, session)
@@ -2320,7 +2321,9 @@ async def upload_scan(
         "nmap": import_nmap,
         "nxc": import_nxc,
         "mimikatz": import_mimikatz,
-        "ntds": import_ntds,
+        # NTDS: the vantage is the DC dumped from; its domain (or the typed one)
+        # is stamped on the bare account names the dump carries.
+        "ntds": lambda s, e, raw, name, host_id: import_ntds(s, e, raw, name, host_id, domain),
         "linpeas": import_linpeas,
         "winpeas": import_winpeas,
         "netstat": lambda s, e, raw, name, host_id: import_netstat(s, e, raw, name, host_id, bool(add_peers)),
