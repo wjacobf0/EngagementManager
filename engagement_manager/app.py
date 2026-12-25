@@ -34,6 +34,7 @@ from .ingest import (
     import_mimikatz,
     import_netstat,
     import_nmap,
+    import_ntds,
     import_nxc,
     import_winpeas,
 )
@@ -2319,6 +2320,7 @@ async def upload_scan(
         "nmap": import_nmap,
         "nxc": import_nxc,
         "mimikatz": import_mimikatz,
+        "ntds": import_ntds,
         "linpeas": import_linpeas,
         "winpeas": import_winpeas,
         "netstat": lambda s, e, raw, name, host_id: import_netstat(s, e, raw, name, host_id, bool(add_peers)),
@@ -2326,7 +2328,7 @@ async def upload_scan(
     }
     if active and tool in importers:
         eng_id = active.id
-        # For mimikatz / netstat this is the host the output was taken on, not a pivot.
+        # For mimikatz / ntds / netstat this is the host the output was taken on, not a pivot.
         vantage_id = int(vantage) if vantage.strip().isdigit() else None
         importer = importers[tool]
         # Import each file on its own so one bad scan doesn't abort the batch.

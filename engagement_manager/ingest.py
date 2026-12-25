@@ -36,6 +36,7 @@ from .parsers.gobuster import parse_gobuster
 from .parsers.linpeas import LinpeasResult, SuidHint, parse_linpeas
 from .parsers.winpeas import WinpeasResult, parse_winpeas
 from .parsers.mimikatz import EMPTY_NT, parse_mimikatz
+from .parsers.ntds import parse_ntds
 from .parsers.netstat import parse_netstat
 from .parsers.nmap import parse_nmap_xml
 from .parsers.nxc import parse_nxc_output
@@ -594,6 +595,144 @@ def import_mimikatz(
     record = ScanImport(
         engagement_id=engagement_id,
         tool="mimikatz",
+        vantage_host_id=host.id if host else None,
+        filename=filename,
+        raw=raw,
+        summary=summary,
+        hosts_created=0,
+        hosts_updated=1 if host else 0,
+    )
+    session.add(record)
+    session.commit()
+    session.refresh(record)
+    return record
+
+
+def import_ntds(
+    session: Session,
+    engagement_id: int,
+    raw: str,
+    filename: str | None = None,
+    source_host_id: int | None = None,
+) -> ScanImport:
+    """Store the NT hashes from an NTDS dump as credentials.
+
+    This is a full domain hash dump (impacket secretsdump / NetExec ``--ntds``):
+    one ``user:rid:lm:nt:::`` line per account. Each NT hash becomes a pass-the-
+    hash credential (``secret_type`` ``nt_hash``), merged on username + domain
+    (case-insensitive) the same way mimikatz dumps are, so re-importing the same
+    file is idempotent and an account already captured another way keeps its
+    primary secret while the RID, account status, any LM hash, and a differing NT
+    hash are recorded in the notes rather than dropped.
+
+    `source_host_id` is the DC the dump was taken on. It is recorded on the
+    import and named in each credential's notes; it is not a pivot, so no reach
+    edge is added.
+    """
+    entries = parse_ntds(raw)
+    host = session.get(Host, source_host_id) if source_host_id else None
+    if host is not None and host.engagement_id != engagement_id:
+        host = None
+    where = f" on {host.hostname or host.ip}" if host else ""
+
+    added = updated = known = 0
+    disabled = machines = empty_pw = 0
+    for e in entries:
+        if e.machine_account:
+            machines += 1
+        if e.enabled is False:
+            disabled += 1
+        if e.nt_hash == EMPTY_NT:
+            empty_pw += 1
+
+        notes = [f"NTDS dump{where}"]
+        if e.rid is not None:
+            notes.append(f"RID {e.rid}")
+        if e.machine_account:
+            notes.append("machine account")
+        if e.enabled is False:
+            notes.append("account disabled")
+        if e.lm_hash:
+            notes.append(f"LM hash {e.lm_hash}")
+        if e.nt_hash == EMPTY_NT:
+            notes.append("NT hash of an empty password")
+
+        stmt = select(Credential).where(
+            Credential.engagement_id == engagement_id,
+            func.lower(Credential.username) == e.username.lower(),
+        )
+        stmt = stmt.where(
+            func.lower(Credential.domain) == e.domain.lower() if e.domain
+            else Credential.domain.is_(None)
+        )
+        # A Kerberos ticket shares the account name but is a different kind of
+        # secret, so never merge the hash onto it.
+        cred = next((c for c in session.exec(stmt).all() if not c.ticket_filename), None)
+
+        if cred is None:
+            session.add(Credential(
+                engagement_id=engagement_id,
+                domain=e.domain,
+                username=e.username,
+                secret_encrypted=encrypt_secret(e.nt_hash),
+                secret_type=SecretType.nt_hash,
+                source=CredentialSource.dump,
+                notes="; ".join(notes),
+            ))
+            added += 1
+            continue
+
+        try:
+            stored = decrypt_secret(cred.secret_encrypted)
+        except ValueError:
+            stored = None
+
+        if stored is not None and stored.lower() == e.nt_hash:
+            known += 1  # already stored as the primary secret
+            continue
+
+        if stored is not None and _SECRET_USABILITY[SecretType.nt_hash] > _SECRET_USABILITY.get(
+            cred.secret_type, 0
+        ):
+            # The stored primary is a less usable secret (a crack-only DCC2, or a
+            # plaintext) — promote the NT hash and keep the old one: a plaintext
+            # becomes the cracked value behind the hash, anything else to notes.
+            if cred.secret_type == SecretType.password and not cred.cracked_encrypted:
+                cred.cracked_encrypted = cred.secret_encrypted
+            elif stored:
+                demoted = f"NTDS{where}: {_secret_label(cred.secret_type, stored)}"
+                if demoted not in (cred.notes or ""):
+                    cred.notes = f"{cred.notes}; {demoted}" if cred.notes else demoted
+            cred.secret_encrypted = encrypt_secret(e.nt_hash)
+            cred.secret_type = SecretType.nt_hash
+            session.add(cred)
+            updated += 1
+        else:
+            # An equally usable hash is already the primary but it differs (a
+            # password change between dumps, or a hash from another source):
+            # record this one in the notes without overwriting what is stored.
+            extra = f"NTDS{where}: {_secret_label(SecretType.nt_hash, e.nt_hash)}"
+            if extra not in (cred.notes or ""):
+                cred.notes = f"{cred.notes}; {extra}" if cred.notes else extra
+                session.add(cred)
+                updated += 1
+            else:
+                known += 1
+
+    bits = [f"{len(entries)} account(s)"]
+    if machines:
+        bits.append(f"{machines} machine account(s)")
+    if disabled:
+        bits.append(f"{disabled} disabled")
+    if empty_pw:
+        bits.append(f"{empty_pw} with a blank password")
+    summary = (
+        f"NTDS dump{where}: " + ", ".join(bits) + "; "
+        f"{added} new credential(s), {updated} updated, {known} already known."
+    )
+    record = ScanImport(
+        engagement_id=engagement_id,
+        tool="ntds",
         vantage_host_id=host.id if host else None,
         filename=filename,
         raw=raw,

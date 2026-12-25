@@ -6,6 +6,7 @@
     engagement-manager import nmap FILE  --engagement NAME
     engagement-manager import nxc  FILE  --engagement NAME
     engagement-manager import mimikatz FILE --engagement NAME [--from HOST]   (HOST = box it was dumped on)
+    engagement-manager import ntds     FILE --engagement NAME [--from HOST]   (HOST = DC it was dumped on)
     engagement-manager import linpeas  FILE --engagement NAME [--from HOST]   (HOST = box it ran on)
     engagement-manager import winpeas  FILE --engagement NAME [--from HOST]   (HOST = box it ran on)
     engagement-manager import netstat  FILE --engagement NAME [--from HOST] [--add-peers]   (HOST = box it ran on)
@@ -30,6 +31,7 @@ from .ingest import (
     import_mimikatz,
     import_netstat,
     import_nmap,
+    import_ntds,
     import_nxc,
     import_winpeas,
 )
@@ -84,8 +86,8 @@ def cmd_import(args: argparse.Namespace) -> int:
         else:
             importer = {
                 "nmap": import_nmap, "nxc": import_nxc,
-                "mimikatz": import_mimikatz, "linpeas": import_linpeas,
-                "winpeas": import_winpeas,
+                "mimikatz": import_mimikatz, "ntds": import_ntds,
+                "linpeas": import_linpeas, "winpeas": import_winpeas,
             }[args.tool]
             record = importer(session, eng.id, raw, args.file, vantage_id)
         via = f" (via host {vantage_id})" if vantage_id else ""
@@ -137,8 +139,8 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--no-open", dest="open", action="store_false", help="do not open a browser")
     serve.set_defaults(func=cmd_serve, open=True)
 
-    imp = sub.add_parser("import", help="import an nmap XML, nxc, mimikatz, linpeas, winpeas, netstat or gobuster output file")
-    imp.add_argument("tool", choices=["nmap", "nxc", "mimikatz", "linpeas", "winpeas", "netstat", "gobuster"])
+    imp = sub.add_parser("import", help="import an nmap XML, nxc, mimikatz, ntds, linpeas, winpeas, netstat or gobuster output file")
+    imp.add_argument("tool", choices=["nmap", "nxc", "mimikatz", "ntds", "linpeas", "winpeas", "netstat", "gobuster"])
     imp.add_argument("--add-peers", action="store_true",
                      help="netstat: also add hosts it has connections with, as reachable through it")
     imp.add_argument("--url", default=None,

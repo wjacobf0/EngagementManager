@@ -185,6 +185,13 @@ engagement-manager where         # print the data directory, db, and key paths
 - **NetExec / CrackMapExec** console output: hosts, domain, OS banner, and
   `domain\user:secret` results, including which succeeded and where they gained
   admin. Hashes vs. passwords are detected heuristically.
+- **NTDS hash dump** (impacket `secretsdump.py -just-dc-ntlm`, NetExec
+  `--ntds`): the `user:rid:lm:nt:::` line per account. Each NT hash becomes a
+  pass-the-hash credential that feeds the `-H` wordlist; the RID, the
+  `(status=Enabled/Disabled)` suffix, any non-empty LM hash, and machine /
+  blank-password accounts are noted. Merges on username+domain like the other
+  dumps, so re-importing is idempotent and an account already captured another
+  way keeps its primary secret.
 - **gobuster dir** output (console capture or a `-o` results file): the target
   host and web port, plus each discovered path with its status code, response
   size, and redirect target. Paths are listed on the host page and de-duplicate

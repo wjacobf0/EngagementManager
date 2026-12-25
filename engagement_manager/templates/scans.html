@@ -17,6 +17,7 @@
     <button id="tab-nmap" type="button" class="tab active" onclick="scanTab('nmap')">nmap XML</button>
     <button id="tab-nxc" type="button" class="tab" onclick="scanTab('nxc')">NetExec</button>
     <button id="tab-mimikatz" type="button" class="tab" onclick="scanTab('mimikatz')">Mimikatz</button>
+    <button id="tab-ntds" type="button" class="tab" onclick="scanTab('ntds')">NTDS</button>
     <button id="tab-linpeas" type="button" class="tab" onclick="scanTab('linpeas')">LinPEAS</button>
     <button id="tab-winpeas" type="button" class="tab" onclick="scanTab('winpeas')">winPEAS</button>
     <button id="tab-netstat" type="button" class="tab" onclick="scanTab('netstat')">netstat</button>
@@ -71,6 +72,29 @@
         {% for h in hosts %}<option value="{{ h.id }}">{{ h.hostname or h.ip }}{% if h.hostname %} ({{ h.ip }}){% endif %}</option>{% endfor %}
       </select>
       <span class="muted small">The host you ran mimikatz on. Its hostname and domain are filled in from the dump if blank.</span>
+    </div>
+    <div class="modal-actions">
+      <button type="button" class="secondary" onclick="emClose('import-scan')">Cancel</button>
+      <button type="submit">Import</button>
+    </div>
+  </form>
+
+  <form id="form-ntds" class="hidden" method="post" action="/scans/ntds" enctype="multipart/form-data">
+    <p class="muted small">
+      Import a full domain hash dump — impacket <code>secretsdump.py -just-dc-ntlm</code> or
+      NetExec <code>--ntds</code> — whose lines are <code>user:rid:lm:nt:::</code> (the
+      <code>(status=Enabled)</code> suffix is read when present). Each NT hash becomes a
+      pass-the-hash credential, feeding the <code>-H</code> wordlist on the Credentials page.
+      Accounts already known gain the RID, status and any LM hash in their notes. You can select several files at once.
+    </p>
+    <div class="field"><label>NTDS dump (.ntds / .txt)</label><input type="file" name="files" accept=".ntds,.txt,.log,text/plain" multiple required /></div>
+    <div class="field">
+      <label>Dumped on</label>
+      <select name="vantage">
+        <option value="">Unknown / not listed</option>
+        {% for h in hosts %}<option value="{{ h.id }}">{{ h.hostname or h.ip }}{% if h.hostname %} ({{ h.ip }}){% endif %}</option>{% endfor %}
+      </select>
+      <span class="muted small">The domain controller you dumped NTDS.dit from. Named in each credential's notes; not treated as a pivot.</span>
     </div>
     <div class="modal-actions">
       <button type="button" class="secondary" onclick="emClose('import-scan')">Cancel</button>
@@ -235,7 +259,7 @@
 
 <script>
   function scanTab(which){
-    for (const t of ['nmap', 'nxc', 'mimikatz', 'linpeas', 'winpeas', 'netstat', 'gobuster']) {
+    for (const t of ['nmap', 'nxc', 'mimikatz', 'ntds', 'linpeas', 'winpeas', 'netstat', 'gobuster']) {
       document.getElementById('tab-' + t).classList.toggle('active', which === t);
       document.getElementById('form-' + t).classList.toggle('hidden', which !== t);
     }
