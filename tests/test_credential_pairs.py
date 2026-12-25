@@ -42,10 +42,11 @@ def _seed():
                 secret_encrypted=encrypt_secret("AAD3B435B51404EEAAD3B435B51404EE"),
                 secret_type=SecretType.ntlm,
             ),
-            # cracked hash -> both a hash pair and a password pair
+            # cracked hash -> both a hash pair and a password pair. (A real NT
+            # hash, not the all-31d6 empty-password one, which is handled apart.)
             Credential(
                 engagement_id=eng.id, username="carol",
-                secret_encrypted=encrypt_secret("31d6cfe0d16ae931b73c59d7e0c089c0"),
+                secret_encrypted=encrypt_secret("c33b5cf9fa1b1bb4894d4a6cd7c54034"),
                 secret_type=SecretType.nt_hash,
                 cracked_encrypted=encrypt_secret("Winter2024!"),
             ),
@@ -97,7 +98,7 @@ def test_hash_pairs_zip_is_aligned_and_lowercased():
     pairs = dict(zip(files["users.txt"], files["nt_hashes.txt"]))
     assert pairs == {
         "bob": "aad3b435b51404eeaad3b435b51404ee",
-        "carol": "31d6cfe0d16ae931b73c59d7e0c089c0",
+        "carol": "c33b5cf9fa1b1bb4894d4a6cd7c54034",
     }
 
 
@@ -117,3 +118,38 @@ def test_pair_counts_shown_on_page():
     assert "/credentials/download/pairs/hashes" in page
     assert "2 matching passwords (zip)" in page
     assert "2 matching NT hashes (zip)" in page
+
+
+def test_blank_password_hash_offered_as_empty_password():
+    """An all-31d6 NT hash is a blank password: it downloads as an empty-string
+    password (for `-p ''`) in both the known-passwords list and the matching-
+    passwords pairs, stays a pass-the-hash hash, and is marked on the page."""
+    from engagement_manager.parsers.ntds import EMPTY_NT
+
+    client = _client()
+    with Session(engine) as s:
+        eng = Engagement(name="blank")
+        s.add(eng)
+        s.flush()
+        s.add(Credential(
+            engagement_id=eng.id, username="svc_blank",
+            secret_encrypted=encrypt_secret(EMPTY_NT),
+            secret_type=SecretType.nt_hash,
+            source=CredentialSource.dump,
+        ))
+        s.commit()
+
+    # Known-passwords wordlist (-p): the blank password is the empty line.
+    pw = client.get("/credentials/download/passwords")
+    assert pw.status_code == 200
+    assert pw.text.splitlines() == [""]
+
+    # Still a pass-the-hash target too.
+    assert EMPTY_NT in client.get("/credentials/download/hashes").text.splitlines()
+
+    # Matching-passwords zip (--no-bruteforce): svc_blank aligned with "".
+    files = _unzip(client.get("/credentials/download/pairs/passwords").content)
+    assert dict(zip(files["users.txt"], files["passwords.txt"])) == {"svc_blank": ""}
+
+    # And it's marked on the page rather than shown as an opaque hash.
+    assert "blank password" in client.get("/credentials").text
