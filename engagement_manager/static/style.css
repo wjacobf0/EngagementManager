@@ -91,7 +91,7 @@ dialog.modal::backdrop { background:rgba(0,0,0,.55); }
 .modal-actions { display:flex; justify-content:flex-end; gap:10px; margin-top:16px; }
 .modal-foot { margin:16px 0 0; padding-top:12px; border-top:1px solid var(--border); }
 button.icon { background:none; border:none; color:var(--muted); font-size:16px; cursor:pointer; padding:4px 8px; }
-.tabs { display:flex; gap:4px; border-bottom:1px solid var(--border); margin-bottom:16px; }
+.tabs { display:flex; flex-wrap:wrap; gap:4px; border-bottom:1px solid var(--border); margin-bottom:16px; }
 button.tab { background:none; border:none; border-bottom:2px solid transparent; color:var(--muted);
   border-radius:0; padding:8px 12px; cursor:pointer; font-weight:600; }
 button.tab.active { color:var(--text); border-bottom-color:var(--accent); }
