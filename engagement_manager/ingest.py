@@ -40,6 +40,7 @@ from .parsers.ntds import parse_ntds
 from .parsers.netstat import parse_netstat
 from .parsers.nmap import parse_nmap_xml
 from .parsers.nxc import parse_nxc_output
+from .parsers.nxc_secrets import looks_like_secrets_dump, parse_nxc_secrets
 from .parsers.nxc_users import parse_nxc_users
 from .parsers.roast import parse_roast
 from .parsers.groups import parse_groups
@@ -247,6 +248,14 @@ def import_nxc(
     filename: str | None = None,
     vantage_host_id: int | None = None,
 ) -> ScanImport:
+    # A --sam / --lsa dump pasted here would import nothing useful (the plain
+    # parser reads only login lines, not the pwdump hashes), so steer it to the
+    # right place instead of silently dropping the hashes.
+    if looks_like_secrets_dump(raw):
+        raise ValueError(
+            "this looks like a NetExec --sam / --lsa secrets dump; import it under "
+            "the 'NetExec SAM/LSA' tab (CLI: import nxc_secrets) so the hashes are captured"
+        )
     parsed = parse_nxc_output(raw)
     created = updated = 0
     touched: list[int] = []
@@ -754,6 +763,198 @@ def import_ntds(
         summary=summary,
         hosts_created=0,
         hosts_updated=1 if host else 0,
+    )
+    session.add(record)
+    session.commit()
+    session.refresh(record)
+    return record
+
+
+def import_nxc_secrets(
+    session: Session,
+    engagement_id: int,
+    raw: str,
+    filename: str | None = None,
+    source_host_id: int | None = None,
+) -> ScanImport:
+    """Store the secrets from a NetExec ``--sam`` / ``--lsa`` dump as credentials.
+
+    One importer handles both (and a file holding both): SAM gives local-account
+    NT hashes, LSA adds the computer account's NT hash, cached-logon DCC2 hashes,
+    and any cleartext service / default-password secrets. Kerberos keys and raw
+    key material in the LSA output are skipped — they are not reusable account
+    credentials.
+
+    SAM accounts and other bare-named local secrets are stamped with the host's
+    NetBIOS name as their domain (so you can see which box each came from, and a
+    local ``Administrator`` stays distinct from the domain one and from the local
+    admins of other boxes). Entries that carry an explicit domain — the
+    ``DOMAIN\\HOST$`` machine account and the ``DOMAIN/user`` cached logons — keep
+    their own.
+
+    The box the dump came from is taken from `source_host_id` when given, else
+    matched (or created) from the IP in the output. Its hostname / domain / OS
+    are filled in from the banner, and it is recorded on the import and named in
+    each credential's notes; it is not a pivot, so no reach edge is added.
+
+    Accounts merge on username + domain (case-insensitively) exactly as the NTDS
+    and mimikatz dumps do: a re-import is idempotent, a more usable secret is
+    promoted over a weaker one already stored (e.g. an NT hash over a crack-only
+    DCC2, keeping a demoted plaintext as the cracked value), and a differing
+    secret is recorded in the notes rather than overwriting the primary. The
+    ordinary login lines NetExec prints are left to the NetExec importer.
+    """
+    dump = parse_nxc_secrets(raw)
+    if not dump.secrets:
+        # Nothing to store: either a plain NetExec scan dropped in the wrong tab,
+        # or a dump whose accounts all errored out. Say which, so the fix is clear.
+        if looks_like_secrets_dump(raw):
+            raise ValueError(
+                "this is a NetExec SAM/LSA dump but no credentials could be read from it "
+                "(the accounts may have errored during extraction)"
+            )
+        raise ValueError(
+            "no SAM/LSA hash lines found — if this is a plain NetExec scan, import it "
+            "under the 'NetExec' tab (CLI: import nxc) instead"
+        )
+
+    host = session.get(Host, source_host_id) if source_host_id else None
+    if host is not None and host.engagement_id != engagement_id:
+        host = None
+    created = 0
+    if host is None and dump.ip:
+        host, is_new = _get_or_create_host(session, engagement_id, dump.ip)
+        created += is_new
+    if host is not None:
+        _fill_blank(host, "hostname", dump.hostname)
+        _fill_blank(host, "domain", dump.ad_domain)
+        _fill_blank(host, "os", dump.os)
+        host.status = HostStatus.alive
+        host.last_seen = datetime.now(timezone.utc)
+        session.add(host)
+        session.flush()
+    where = f" on {host.hostname or host.ip}" if host else ""
+
+    # Bare-named local accounts belong to this machine; stamp its NetBIOS name as
+    # their domain. This records which box each came from and keeps a local
+    # Administrator distinct from the domain one and from other boxes' local
+    # admins. Entries that already carry a domain (the machine account, cached
+    # logons) keep their own.
+    machine = dump.hostname or (host.hostname if host else None)
+    if machine:
+        for s in dump.secrets:
+            if not s.domain:
+                s.domain = machine
+
+    added = updated = known = 0
+    nt = dcc2 = plaintext = 0
+    for s in dump.secrets:
+        if s.nt_hash:
+            value, secret_type = s.nt_hash, SecretType.nt_hash
+            nt += 1
+        elif s.password:
+            value, secret_type = s.password, SecretType.password
+            plaintext += 1
+        elif s.dcc2:
+            value, secret_type = s.dcc2, SecretType.dcc2
+            dcc2 += 1
+        else:
+            continue
+
+        notes = [f"nxc {s.kind}{where}"]
+        if s.rid is not None:
+            notes.append(f"RID {s.rid}")
+        if s.machine_account:
+            notes.append("machine account")
+        if s.lm_hash:
+            notes.append(f"LM hash {s.lm_hash}")
+        if secret_type == SecretType.nt_hash and value == EMPTY_NT:
+            notes.append("NT hash of an empty password")
+        if secret_type == SecretType.dcc2:
+            notes.append("cached domain logon; crack offline with hashcat -m 2100")
+
+        stmt = select(Credential).where(
+            Credential.engagement_id == engagement_id,
+            func.lower(Credential.username) == s.username.lower(),
+        )
+        stmt = stmt.where(
+            func.lower(Credential.domain) == s.domain.lower() if s.domain
+            else Credential.domain.is_(None)
+        )
+        # A Kerberos ticket shares the account name but is a different kind of
+        # secret, so never merge onto it.
+        cred = next((c for c in session.exec(stmt).all() if not c.ticket_filename), None)
+
+        if cred is None:
+            session.add(Credential(
+                engagement_id=engagement_id,
+                domain=s.domain,
+                username=s.username,
+                secret_encrypted=encrypt_secret(value),
+                secret_type=secret_type,
+                source=CredentialSource.dump,
+                notes="; ".join(notes),
+            ))
+            added += 1
+            continue
+
+        try:
+            stored = decrypt_secret(cred.secret_encrypted)
+        except ValueError:
+            stored = None
+
+        if stored is not None and stored.lower() == value.lower():
+            known += 1  # already stored as the primary secret
+            continue
+
+        if stored is not None and _SECRET_USABILITY.get(secret_type, 0) > _SECRET_USABILITY.get(
+            cred.secret_type, 0
+        ):
+            # A more usable secret than the stored primary: promote it, keeping
+            # the old one (a plaintext becomes the cracked value behind the hash,
+            # anything else goes to the notes).
+            if secret_type == SecretType.nt_hash and cred.secret_type == SecretType.password:
+                if not cred.cracked_encrypted:
+                    cred.cracked_encrypted = cred.secret_encrypted
+            elif stored:
+                demoted = f"nxc {dump.kind}{where}: {_secret_label(cred.secret_type, stored)}"
+                if demoted not in (cred.notes or ""):
+                    cred.notes = f"{cred.notes}; {demoted}" if cred.notes else demoted
+            cred.secret_encrypted = encrypt_secret(value)
+            cred.secret_type = secret_type
+            session.add(cred)
+            updated += 1
+        else:
+            # Same account, a different or less usable secret: record it in the
+            # notes without overwriting the primary.
+            extra = f"nxc {s.kind}{where}: {_secret_label(secret_type, value)}"
+            if extra not in (cred.notes or ""):
+                cred.notes = f"{cred.notes}; {extra}" if cred.notes else extra
+                session.add(cred)
+                updated += 1
+            else:
+                known += 1
+
+    bits = [f"{len(dump.secrets)} secret(s)"]
+    if nt:
+        bits.append(f"{nt} NT hash(es)")
+    if dcc2:
+        bits.append(f"{dcc2} cached DCC2")
+    if plaintext:
+        bits.append(f"{plaintext} cleartext")
+    summary = (
+        f"nxc {dump.kind} dump{where}: " + ", ".join(bits) + "; "
+        f"{added} new credential(s), {updated} updated, {known} already known."
+    )
+    record = ScanImport(
+        engagement_id=engagement_id,
+        tool="nxc_secrets",
+        vantage_host_id=host.id if host else None,
+        filename=filename,
+        raw=raw,
+        summary=summary,
+        hosts_created=created,
+        hosts_updated=1 if (host and not created) else 0,
     )
     session.add(record)
     session.commit()

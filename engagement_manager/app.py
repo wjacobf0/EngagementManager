@@ -37,6 +37,7 @@ from .ingest import (
     import_nmap,
     import_ntds,
     import_nxc,
+    import_nxc_secrets,
     import_winpeas,
 )
 from .models import (
@@ -2341,6 +2342,8 @@ async def upload_scan(
         # NTDS: the vantage is the DC dumped from; its domain (or the typed one)
         # is stamped on the bare account names the dump carries.
         "ntds": lambda s, e, raw, name, host_id: import_ntds(s, e, raw, name, host_id, domain),
+        # NetExec SAM/LSA secret dumps: the vantage is the box they were taken on.
+        "nxc_secrets": import_nxc_secrets,
         "linpeas": import_linpeas,
         "winpeas": import_winpeas,
         "netstat": lambda s, e, raw, name, host_id: import_netstat(s, e, raw, name, host_id, bool(add_peers)),

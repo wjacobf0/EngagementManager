@@ -107,6 +107,12 @@ engagement-manager import nmap acme.xml -e "ACME Internal"
 nxc smb 10.0.0.0/24 -u users.txt -p passwords.txt | tee acme-nxc.txt
 engagement-manager import nxc acme-nxc.txt -e "ACME Internal"
 
+# NetExec SAM / LSA secret dump (once you have admin on a box), then import it
+nxc smb 10.0.0.7 -u admin -p 'Pass!' --sam | tee acme-sam.txt
+nxc smb 10.0.0.7 -u admin -p 'Pass!' --lsa | tee acme-lsa.txt
+engagement-manager import nxc_secrets acme-sam.txt -e "ACME Internal" --from 10.0.0.7
+engagement-manager import nxc_secrets acme-lsa.txt -e "ACME Internal" --from 10.0.0.7
+
 # gobuster dir: capture the console output (or use -o), then import it
 gobuster dir -u http://10.0.0.7 -w /usr/share/dirb/wordlists/big.txt -k -r | tee acme-gb.txt
 engagement-manager import gobuster acme-gb.txt -e "ACME Internal"
@@ -192,6 +198,18 @@ engagement-manager where         # print the data directory, db, and key paths
   blank-password accounts are noted. Merges on username+domain like the other
   dumps, so re-importing is idempotent and an account already captured another
   way keeps its primary secret.
+- **NetExec SAM / LSA secret dump** (`nxc smb ... --sam` / `--lsa`): the SAM
+  local-account NT hashes, plus from LSA the computer account's NT hash, cached
+  domain logons as crack-only `$DCC2$` (hashcat `-m 2100`) hashes, and any
+  cleartext service / default-password secrets — each stored as a credential.
+  Kerberos keys, the machine account's binary `plain_password_hex`, and raw key
+  material (`dpapi_*`, `NL$KM`) are skipped, as are NetExec's per-account error
+  lines. Local accounts are stamped with the host's NetBIOS name so you can see
+  which box each came from and a local `Administrator` stays distinct from the
+  domain one and from other boxes' local admins; the machine account and cached
+  logons keep their own domain. Merges like the other dumps, so re-importing is
+  idempotent and a more usable secret (an NT hash over a stored DCC2) is promoted
+  while the demoted one is kept.
 - **gobuster dir** output (console capture or a `-o` results file): the target
   host and web port, plus each discovered path with its status code, response
   size, and redirect target. Paths are listed on the host page and de-duplicate
