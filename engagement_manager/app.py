@@ -2454,3 +2454,46 @@ def delete_scan(scan_id: int, session: Session = Depends(get_session)):
         session.delete(scan)
         session.commit()
     return RedirectResponse("/scans", status_code=303)
+
+
+# --------------------------------------------------------------------------- #
+# Info
+# --------------------------------------------------------------------------- #
+@app.get("/info", response_class=HTMLResponse)
+def info_page(request: Request, session: Session = Depends(get_session)):
+    from importlib.metadata import PackageNotFoundError
+    from importlib.metadata import version as pkg_version
+
+    from .config import get_config
+    from .known_exploits import _SEV_ORDER, EXPLOITS
+
+    try:
+        version = pkg_version("engagement-manager")
+    except PackageNotFoundError:
+        version = "dev"
+    cfg = get_config()
+    # Apache httpd path-traversal / RCE exploits, straight from the same catalog
+    # the host pages match detected versions against, so this stays in step.
+    traversal_or_rce = {"RCE", "Command injection", "File inclusion", "Directory traversal"}
+    apache_exploits = sorted(
+        (e for e in EXPLOITS if e.product == "Apache httpd" and e.kind in traversal_or_rce),
+        key=lambda e: (_SEV_ORDER.get(e.severity, 9), e.affects),
+    )
+    openssh_exploits = sorted(
+        (e for e in EXPLOITS if e.product == "OpenSSH"),
+        key=lambda e: (_SEV_ORDER.get(e.severity, 9), e.affects),
+    )
+    return templates.TemplateResponse(
+        request,
+        "info.html",
+        _ctx(
+            request,
+            session,
+            version=version,
+            data_dir=cfg.data_dir,
+            db_path=cfg.db_path,
+            key_path=cfg.key_path,
+            apache_exploits=apache_exploits,
+            openssh_exploits=openssh_exploits,
+        ),
+    )

@@ -1,0 +1,161 @@
+{% extends "base.html" %}
+
+{# One exploit catalog table (Affected · Type · CVE · Exploit · Refs). #}
+{% macro exploit_table(exploits) %}
+<div class="table-wrap">
+  <table>
+    <thead>
+      <tr><th>Affected</th><th>Type</th><th>CVE</th><th>Exploit</th><th>Refs</th></tr>
+    </thead>
+    <tbody>
+      {% for e in exploits %}
+      <tr>
+        <td class="nowrap mono">{{ e.affects }}</td>
+        <td><span class="badge sev-{{ e.severity }}">{{ e.kind }}</span></td>
+        <td class="nowrap">
+          {% if e.cve %}<a href="{{ e.nvd_url }}" target="_blank" rel="noopener noreferrer" class="mono">{{ e.cve }}</a>{% else %}<span class="muted">—</span>{% endif %}
+        </td>
+        <td>
+          <div class="s-name">{{ e.title }}</div>
+          {% if e.note %}<div class="desc muted">{{ e.note }}</div>{% endif %}
+          <div class="exploit-cmds">
+            {% if e.test %}<code class="cmd" title="Command to confirm the vuln (replace TARGET with the host).">{{ e.test }}</code>{% endif %}
+            {% if e.searchsploit %}<code class="cmd">{{ e.searchsploit }}</code>{% endif %}
+            {% if e.msf %}<code class="cmd">use {{ e.msf }}</code>{% endif %}
+          </div>
+        </td>
+        <td>
+          <div class="exploit-refs muted small">
+            {% if e.edb_ids %}
+              Exploit-DB:
+              {% for id, url in e.edb_links[:4] %}<a href="{{ url }}" target="_blank" rel="noopener noreferrer" class="mono">{{ id }}</a>{{ "," if not loop.last }} {% endfor %}
+              {% if e.edb_ids|length > 4 %}+{{ e.edb_ids|length - 4 }} more{% endif %}
+            {% elif e.cve %}
+              <span title="searchsploit --cve finds nothing for this CVE. Public code, if any, is usually on GitHub.">No Exploit-DB entry</span>
+            {% endif %}
+            {% if e.github_url %}· <a href="{{ e.github_url }}" target="_blank" rel="noopener noreferrer">GitHub PoCs</a>{% endif %}
+          </div>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endmacro %}
+
+{% block body %}
+<div class="topbar">
+  <h1>Info</h1>
+  <div class="right"><span class="muted small">Engagement Manager v{{ version }}</span></div>
+</div>
+
+<div class="card">
+  <div class="card-head"><h3>About</h3></div>
+  <p class="desc">
+    A local, Python-only tool for keeping track of a penetration test: hosts, services,
+    credentials, per-host OSCP progress, proof screenshots, exploits, findings, and imported
+    scan output. It runs as a single process on your machine, bound to localhost, backed by
+    one SQLite file.
+  </p>
+  <p class="desc muted">
+    For authorized assessments only — this is record-keeping for tests you already have
+    permission to run.
+  </p>
+</div>
+
+<div class="card">
+  <div class="card-head"><h3>Pages</h3></div>
+  <table>
+    <tbody>
+      <tr><td class="nowrap"><a href="/">Dashboard</a></td><td class="desc">Engagement overview: host counts, rooted boxes, recent activity.</td></tr>
+      <tr><td class="nowrap"><a href="/hosts">Hosts</a></td><td class="desc">Every target, with a compact F&nbsp;L&nbsp;R&nbsp;P progress indicator. Each host page holds notes, ports, web paths, reachability, exploits, scripts, screenshots, and flags.</td></tr>
+      <tr><td class="nowrap"><a href="/topology">Topology</a></td><td class="desc">The reach graph rooted at your operator box: direct hosts first, hosts behind pivots next, tunnels labeled by method.</td></tr>
+      <tr><td class="nowrap"><a href="/credentials">Credentials</a></td><td class="desc">Every captured username and secret, validation state, merging of duplicates, and one-per-line wordlist exports ready for NetExec.</td></tr>
+      <tr><td class="nowrap"><a href="/bloodhound">BloodHound</a></td><td class="desc">AD ACL misconfigurations inverted from a SharpHound / BloodHound&nbsp;CE collection: who can add themselves to a group, or edit, reset, take over, or DCSync another object.</td></tr>
+      <tr><td class="nowrap"><a href="/coverage">Coverage &amp; Gaps</a></td><td class="desc">Where a credential hasn't been tried yet: protocol-aware gaps with a suggested command each, plus the full credential-by-host matrix.</td></tr>
+      <tr><td class="nowrap"><a href="/findings">Findings</a></td><td class="desc">Every vulnerability in the engagement — title, severity, host, impact, reproduction steps.</td></tr>
+      <tr><td class="nowrap"><a href="/scans">Scan Imports</a></td><td class="desc">Import nmap XML, NetExec, Mimikatz, NTDS, SAM/LSA dumps, LinPEAS, winPEAS, netstat, and gobuster output. Re-imports merge by IP instead of duplicating.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="card">
+  <div class="card-head"><h3>Where your data lives</h3></div>
+  <div class="kv">
+    <div><span class="l">Data directory</span><span class="mono break">{{ data_dir }}</span></div>
+    <div><span class="l">Database</span><span class="mono break">{{ db_path }}</span></div>
+    <div><span class="l">Encryption key</span><span class="mono break">{{ key_path }}</span></div>
+  </div>
+  <p class="desc muted" style="margin-bottom:0">
+    Back up both files together: the database is useless without the key, and losing the key
+    makes stored secrets unrecoverable. To move to another machine, copy both. Override the
+    location with the <code>EM_DATA_DIR</code> environment variable.
+  </p>
+</div>
+
+<div class="card">
+  <div class="card-head"><h3>Import from the terminal</h3></div>
+  <p class="desc">Scans can be imported without opening the UI. The engagement is created automatically if the name is new.</p>
+  <pre class="code">nmap -oX acme.xml 10.0.0.0/24
+engagement-manager import nmap acme.xml -e "ACME Internal"
+
+nxc smb 10.0.0.0/24 -u users.txt -p passwords.txt | tee acme-nxc.txt
+engagement-manager import nxc acme-nxc.txt -e "ACME Internal"
+
+# run from behind a pivot? record where the scan was run from:
+engagement-manager import nmap internal.xml -e "ACME Internal" --from 10.0.0.5
+
+engagement-manager engagements   # list engagements
+engagement-manager where         # print the data directory, db, and key paths</pre>
+  <p class="desc muted" style="margin-bottom:0">
+    Also supported: <code>import nxc_secrets</code> (SAM/LSA dumps), <code>import ntds</code>,
+    <code>import mimikatz</code>, <code>import linpeas</code>, <code>import winpeas</code>,
+    <code>import netstat</code>, and <code>import gobuster</code>. The importer expects UTF-8;
+    in Windows PowerShell 5.1, save output with <code>| Out-File -Encoding utf8</code> instead
+    of <code>tee</code> or <code>&gt;</code>.
+  </p>
+</div>
+
+<div class="card">
+  <div class="card-head"><h3>Apache HTTP Server — path traversal &amp; RCE</h3></div>
+  <p class="desc">
+    Known path-traversal and remote-code-execution exploits for Apache <span class="mono">httpd</span>, keyed by the
+    affected versions. These are the same rules the host pages match a detected server version against, so a host
+    running one of these shows the matching exploit inline on its page. A version match is a lead, not proof — distro
+    packages (Ubuntu, Debian, RHEL) backport fixes without changing the upstream version, and several of these need a
+    non-default module or setting.
+  </p>
+  {{ exploit_table(apache_exploits) }}
+  <p class="desc muted" style="margin-bottom:0">
+    The two version-specific entries (CVE-2021-41773 on 2.4.49, CVE-2021-42013 on 2.4.50 bypassing its fix) are the
+    direct Apache-core path-traversal → RCE bugs; the rest are the classic Apache-context footholds (LFI/RFI, PHP
+    wrappers, Shellshock) that aren't httpd version bugs but are where these servers usually fall.
+  </p>
+</div>
+
+<div class="card">
+  <div class="card-head"><h3>OpenSSH — known exploits by version</h3></div>
+  <p class="desc">
+    Public exploits for OpenSSH, keyed by the affected version. The host pages match these against a detected
+    <span class="mono">OpenSSH</span> banner, so a host running a listed version shows the matching entry inline. SSH
+    rarely yields a pre-auth RCE on a patched daemon — the practical value here is username enumeration (to build a
+    spray list) and the restricted-shell / scp breakout; a version match is a lead, not proof, since distro packages
+    backport fixes without bumping the upstream version.
+  </p>
+  {{ exploit_table(openssh_exploits) }}
+  <p class="desc muted" style="margin-bottom:0">
+    Once you have a candidate user list, the real way in is almost always reused or sprayed credentials — see a host's
+    SSH checks on its page for the <code>hydra</code> / <code>nxc ssh</code> spray commands.
+  </p>
+</div>
+
+<div class="card">
+  <div class="card-head"><h3>Security notes</h3></div>
+  <ul class="desc" style="margin:0; padding-left:18px">
+    <li>Designed to run on your own machine, bound to <span class="mono">127.0.0.1</span>. There is no login, because the tool assumes the local user is you. Do not expose the port to a network.</li>
+    <li>Captured secrets are encrypted at rest with Fernet (AES-128-CBC + HMAC) and decrypted only when rendered in the UI.</li>
+    <li>The key file is written with owner-only permissions (0600) on Linux; on Windows it relies on the NTFS ACLs of your user profile.</li>
+    <li>nmap XML is parsed with <code>defusedxml</code>, so malformed or hostile scan files cannot trigger XXE.</li>
+  </ul>
+</div>
+{% endblock %}
