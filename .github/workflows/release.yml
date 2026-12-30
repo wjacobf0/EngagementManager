@@ -1,0 +1,60 @@
+name: Release binaries
+
+# Publishing a GitHub release builds a standalone binary per OS and attaches
+# it to that release.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write  # needed to upload release assets
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            built: engagement-manager.exe
+            asset: engagement-manager-windows-x64.exe
+          - os: ubuntu-24.04
+            built: engagement-manager
+            asset: engagement-manager-linux-x64
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install
+        run: pip install . pyinstaller
+
+      - name: Build
+        # app.py is loaded by uvicorn from a string and the templates/static
+        # files are data, so PyInstaller has to be told about both.
+        run: >
+          pyinstaller --onefile --name engagement-manager
+          --collect-submodules engagement_manager
+          --collect-data engagement_manager
+          packaging/launcher.py
+
+      - name: Smoke test
+        env:
+          EM_DATA_DIR: ${{ runner.temp }}/em-data
+        run: |
+          ./dist/${{ matrix.built }} where
+          ./dist/${{ matrix.built }} engagements
+
+      - name: Attach to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          mv "dist/${{ matrix.built }}" "dist/${{ matrix.asset }}"
+          gh release upload "$TAG" "dist/${{ matrix.asset }}" --clobber

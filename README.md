@@ -7,15 +7,16 @@ services, users, credentials (passwords and hashes), per-host progress
 (foothold / local.txt / privesc / proof.txt), proof screenshots, exploits,
 findings, and the output of `nmap`, NetExec (`nxc`), and `gobuster` scans. No Node, no
 Docker, no database server. It runs on
-Kali or Windows with a single `pipx install` and one command, stores everything
-in a local SQLite file, and opens a web UI in your browser.
+Kali or Windows from a single downloaded binary or a `pipx install`, stores
+everything in a local SQLite file, and opens a web UI in your browser.
 
 > For authorized assessments only. This is record-keeping for tests you already
 > have permission to run.
 
 ## Why it stays out of your way
 
-- **One install, one command.** `pipx install .` then `engagement-manager`.
+- **One install, one command.** Download the binary (or `pipx install .`), then
+  run `engagement-manager`.
 - **Runs on localhost.** Binds to `127.0.0.1` by default; nothing is exposed.
 - **Zero config.** The SQLite database and a per-user encryption key are created
   automatically on first run under `~/.local/share/engagement-manager/`.
@@ -25,7 +26,42 @@ in a local SQLite file, and opens a web UI in your browser.
 
 ## Install
 
-Runs on Python 3.11 through 3.14. Either path gives you two commands:
+Either download a prebuilt binary (no Python needed) or install from source
+with `pipx`.
+
+### Prebuilt binary
+
+Each [release](https://github.com/wjacobf0/EngagementManager/releases) has a
+standalone, single-file build attached:
+
+| Platform | File |
+| --- | --- |
+| Windows (x64) | `engagement-manager-windows-x64.exe` |
+| Linux (x64) | `engagement-manager-linux-x64` |
+
+Rename it to `engagement-manager` (`engagement-manager.exe` on Windows) and put
+it somewhere on your `PATH` so the commands in this README work as written. On
+Linux, make it executable first:
+
+```bash
+chmod +x engagement-manager-linux-x64
+sudo mv engagement-manager-linux-x64 /usr/local/bin/engagement-manager
+```
+
+Things to know:
+
+- The Windows build is unsigned, so SmartScreen warns on first run (**More
+  info → Run anyway**), and some antivirus products flag single-file Python
+  builds.
+- The Linux build needs glibc 2.39 or newer (current Kali, Ubuntu 24.04+). On
+  an older distro, install from source instead.
+- The binary has no `em` alias; that comes only with the `pipx` install.
+- It uses the same data directory as a source install, so you can switch
+  between the two without moving anything.
+
+### From source
+
+Runs on Python 3.11 through 3.14. Either path below gives you two commands:
 `engagement-manager` and the short alias `em`.
 
 ### Linux (Kali)
@@ -436,6 +472,29 @@ HostCredential               a credential proven against a host, with access lev
 - The key file is written with owner-only permissions (0600) on Linux. On
   Windows it relies on the NTFS ACLs of your user profile directory, which
   already restrict access to your account.
+
+## Releasing
+
+Publishing a GitHub release builds the binaries and attaches them to it:
+
+1. Bump `version` in `pyproject.toml` and push to `main`.
+2. Publish a release with a new tag, from the GitHub **Releases** page or with
+   `gh release create v0.3.0 --generate-notes`.
+
+The `Release binaries` workflow (`.github/workflows/release.yml`) then runs
+PyInstaller on Windows and Linux runners, smoke-tests each build, and uploads
+both files to the release a few minutes later. A draft release doesn't trigger
+it; the build starts when the release is published.
+
+To build one locally for the platform you're on:
+
+```bash
+pip install . pyinstaller
+pyinstaller --onefile --name engagement-manager \
+  --collect-submodules engagement_manager --collect-data engagement_manager \
+  packaging/launcher.py
+# result: dist/engagement-manager (or dist\engagement-manager.exe)
+```
 
 ## Extending it
 
