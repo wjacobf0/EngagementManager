@@ -141,6 +141,41 @@ def test_logonpasswords_hash_and_plaintext_merge():
     assert joe.password == "Flowers1"
 
 
+MACHINE_LOGON = """\
+mimikatz # sekurlsa::logonpasswords
+
+Authentication Id : 0 ; 996 (00000000:000003e4)
+Session           : Service from 0
+User Name         : MS01$
+Domain            : OSCP
+	msv :
+	 [00000003] Primary
+	 * Username : MS01$
+	 * Domain   : OSCP
+	 * NTLM     : cbe2aba6fb6a9a54c889087fab8afeba
+	 * SHA1     : d655f9adcbc76cfddb675a8accca0292ae346abd
+	kerberos :
+	 * Username : MS01$
+	 * Domain   : oscp.exam
+	 * Password : 0a 53 d4 0c 1e 21 7a 33 e4 b2 5c 69 52 a8 ce 85 47 d8 f0 c0 87 03 d2 2a 85 79 e8 0a
+"""
+
+
+def test_logonpasswords_hex_kerberos_password_kept():
+    """A machine account's Kerberos password is raw bytes printed as hex pairs.
+
+    It is the account's real cleartext secret, so it is kept (compacted to hex),
+    not dropped as noise, and flagged so the importer can label it.
+    """
+    dump = parse_mimikatz(MACHINE_LOGON)
+    ms01 = _by_user(dump)[("oscp.exam", "MS01$")]
+    assert ms01.nt_hash == "cbe2aba6fb6a9a54c889087fab8afeba"
+    assert ms01.machine_account is True
+    assert ms01.password_is_hex is True
+    # Spaces stripped, lowercased, nothing else changed.
+    assert ms01.password == "0a53d40c1e217a33e4b25c6952a8ce8547d8f0c08703d22a8579e80a"
+
+
 CACHE = """\
 mimikatz # lsadump::cache
 Domain : FILES02

@@ -514,6 +514,8 @@ def import_mimikatz(
         notes = [f"mimikatz {pc.source}{where}"]
         if pc.machine_account:
             notes.append("machine account")
+        if pc.password and pc.password_is_hex:
+            notes.append("Kerberos cleartext password shown as hex (raw password bytes)")
         if pc.nt_hash == EMPTY_NT:
             notes.append("NT hash of an empty password")
         if pc.previous_nt:

@@ -11,10 +11,12 @@ Handles the commands that dump reusable secrets:
     lsadump::cache             cached domain logons as MS-Cache v2 (DCC2) hashes
 
 Works on a `log` file or pasted console text, with several commands in one
-file. Noise is dropped: Window Manager / Font Driver sessions (they only repeat
-the machine account), "(null)" values, the machine account's random binary
-Kerberos password, accounts with no hash, and the LSA secrets that are key
-material rather than a reusable credential (DPAPI_SYSTEM, NL$KM, a blank
+file. A Kerberos password printed as raw hex pairs (machine and gMSA accounts
+have a random binary password Windows can't render as text) is kept as the
+account's cleartext secret, compacted to hex, rather than dropped. Noise is
+dropped: Window Manager / Font Driver sessions (they only repeat the machine
+account), "(null)" values, accounts with no hash, and the LSA secrets that are
+key material rather than a reusable credential (DPAPI_SYSTEM, NL$KM, a blank
 DefaultPassword, and virtual service accounts like LocalSystem).
 """
 from __future__ import annotations
@@ -26,7 +28,8 @@ EMPTY_NT = "31d6cfe0d16ae931b73c59d7e0c089c0"  # NT hash of the empty password
 
 _COMMAND = re.compile(r"^mimikatz(?:\([^)]*\))?\s*#\s*(\S+)", re.M)
 _HASH = re.compile(r"^[0-9a-fA-F]{32}$")
-# Machine accounts' Kerberos "password" is random bytes printed as hex pairs.
+# A Kerberos "password" printed as hex pairs: machine / gMSA accounts have a
+# random binary password that is the account's real cleartext secret in bytes.
 _HEX_BLOB = re.compile(r"^(?:[0-9a-fA-F]{2}\s+){16,}[0-9a-fA-F]{2}\s*$")
 _PACKAGES = ("msv", "tspkg", "wdigest", "kerberos", "ssp", "livessp", "credman", "cloudap")
 _SKIP_USERS = {"wdagutilityaccount"}  # random hash, account disabled by default
@@ -49,6 +52,7 @@ class MimikatzCred:
     previous_nt: list[str] = field(default_factory=list)
     source: str = ""  # e.g. "sekurlsa::logonpasswords (RemoteInteractive)"
     machine_account: bool = False
+    password_is_hex: bool = False  # password is raw bytes shown as hex (machine/gMSA)
 
     @property
     def key(self) -> tuple[str, str]:
@@ -113,7 +117,7 @@ def _parse_logonpasswords(body: str, dump: MimikatzDump) -> list[MimikatzCred]:
             entries.append((package, entry))
 
         nt = user = dom = None
-        passwords: list[tuple[str, str, str | None]] = []  # (password, user, domain)
+        passwords: list[tuple[str, str, str | None, bool]] = []  # (password, user, domain, is_hex)
         for pkg, e in entries:
             u, d = _value(e.get("username")), _value(e.get("domain"))
             if pkg == "kerberos" and u and d and "." in d:
@@ -124,13 +128,20 @@ def _parse_logonpasswords(body: str, dump: MimikatzDump) -> list[MimikatzCred]:
                 if h and _HASH.match(h):
                     nt, user, dom = h.lower(), u, d
             pw = _value(e.get("password"))
-            if not pw or not u or _HEX_BLOB.match(pw):
+            if not pw or not u:
                 continue
+            is_hex = bool(_HEX_BLOB.match(pw))
+            if is_hex:
+                # The account's real cleartext password in raw bytes; keep it
+                # compacted to hex instead of dropping it (usable for silver
+                # tickets / overpass-the-hash).
+                pw = re.sub(r"\s+", "", pw).lower()
             if pkg == "credman":
                 # A saved Windows credential for some other target: its own account.
-                found.append(MimikatzCred(u, d, password=pw, source="sekurlsa::logonpasswords (credman)"))
+                found.append(MimikatzCred(u, d, password=pw, password_is_hex=is_hex,
+                                          source="sekurlsa::logonpasswords (credman)"))
             else:
-                passwords.append((pw, u, d))
+                passwords.append((pw, u, d, is_hex))
 
         if user:
             machine = user.endswith("$")
@@ -139,11 +150,14 @@ def _parse_logonpasswords(body: str, dump: MimikatzDump) -> list[MimikatzCred]:
                 source="sekurlsa::logonpasswords" + (f" ({logon_type})" if logon_type and not machine else ""),
             )
             # A plaintext from the same logon belongs to the same account.
-            cred.password = next((pw for pw, u, _ in passwords if u.lower() == user.lower()), None)
+            same = next(((pw, is_hex) for pw, u, _, is_hex in passwords if u.lower() == user.lower()), None)
+            if same:
+                cred.password, cred.password_is_hex = same
             found.append(cred)
         else:
-            for pw, u, d in passwords:
-                found.append(MimikatzCred(u, d, password=pw, source="sekurlsa::logonpasswords"))
+            for pw, u, d, is_hex in passwords:
+                found.append(MimikatzCred(u, d, password=pw, password_is_hex=is_hex,
+                                          source="sekurlsa::logonpasswords"))
 
     # Rename NetBIOS domains (OSCP) to the FQDN (oscp.exam) when the dump shows it,
     # so these merge with accounts nxc / LDAP imports recorded under the FQDN.
@@ -314,7 +328,8 @@ def parse_mimikatz(raw: str) -> MimikatzDump:
             merged[c.key] = c
             continue
         have.nt_hash = have.nt_hash or c.nt_hash
-        have.password = have.password or c.password
+        if not have.password and c.password:
+            have.password, have.password_is_hex = c.password, c.password_is_hex
         have.dcc2 = have.dcc2 or c.dcc2
         for h in c.previous_nt:
             if h not in have.previous_nt and h != have.nt_hash:
