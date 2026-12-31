@@ -153,3 +153,49 @@ def test_blank_password_hash_offered_as_empty_password():
 
     # And it's marked on the page rather than shown as an opaque hash.
     assert "blank password" in client.get("/credentials").text
+
+
+def test_hex_kerberos_password_only_sprayed_when_it_decodes_to_text():
+    """A Kerberos password kept as raw hex is written to the -p outputs only when
+    it decodes to clean text; a machine account's random binary password never
+    does, so it is used by its NT hash with -H instead."""
+    # A real machine-account password: random bytes with a lone UTF-16 surrogate,
+    # so it cannot be decoded to text (nor written as a UTF-8 wordlist line).
+    binary_hex = (b"\x41\x00" * 4 + b"\x00\xd8" + b"\x41\x00" * 4).hex()
+    # A (hypothetical) account whose binary password happens to be clean text.
+    clean = "Cl34nMachinePass!"
+    clean_hex = clean.encode("utf-16-le").hex()
+
+    client = _client()
+    with Session(engine) as s:
+        eng = Engagement(name="hexpw")
+        s.add(eng)
+        s.flush()
+        # Machine account: NT hash is the primary, the binary hex is the "cracked".
+        s.add(Credential(
+            engagement_id=eng.id, domain="oscp.exam", username="MS01$",
+            secret_encrypted=encrypt_secret("cbe2aba6fb6a9a54c889087fab8afeba"),
+            secret_type=SecretType.nt_hash,
+            cracked_encrypted=encrypt_secret(binary_hex),
+            source=CredentialSource.dump,
+        ))
+        # gMSA whose stored password decodes to real text.
+        s.add(Credential(
+            engagement_id=eng.id, domain="oscp.exam", username="svc_gmsa$",
+            secret_encrypted=encrypt_secret(clean_hex),
+            secret_type=SecretType.password,
+            source=CredentialSource.dump,
+        ))
+        s.commit()
+
+    passwords = client.get("/credentials/download/passwords").text.splitlines()
+    hashes = client.get("/credentials/download/hashes").text.splitlines()
+
+    # The random binary password is never emitted as a -p entry...
+    assert binary_hex not in passwords
+    # ...but the machine account is sprayable by its NT hash (-H).
+    assert "cbe2aba6fb6a9a54c889087fab8afeba" in hashes
+    # The clean-text password is decoded and written as a real -p password,
+    # not left as hex.
+    assert clean in passwords
+    assert clean_hex not in passwords

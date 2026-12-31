@@ -1546,6 +1546,54 @@ def _decrypt_or_none(ciphertext: Optional[str]) -> Optional[str]:
         return None
 
 
+def _looks_like_hex_blob(value: str | None) -> bool:
+    """True for a secret stored as raw password bytes in hex.
+
+    A machine / gMSA account's Kerberos password is random binary that mimikatz
+    (and this importer) keep as hex — it is not a plaintext you can log in with.
+    It is long and all-hex, which sets it apart from a 32-char NT/LM hash (the
+    thing you actually paste into nxc -H) or a DCC2 string (has $/# separators).
+    """
+    return bool(value) and len(value) > 32 and all(c in "0123456789abcdefABCDEF" for c in value)
+
+
+def _decoded_hex_password(value: str) -> Optional[str]:
+    """Decode a raw-hex Kerberos password to plaintext, but only when the result
+    is genuinely usable as a -p wordlist entry.
+
+    The hex is the password's raw UTF-16LE bytes. It is worth writing as a real
+    password only if it decodes to valid text with no control, newline or NUL
+    characters — so it survives a UTF-8 text file (the wordlist format) and nxc
+    re-encoding it to UTF-16LE to compute the NT key. A machine / gMSA account's
+    random binary password is (almost) never valid text — mimikatz prints it as
+    hex for exactly that reason — so this returns None, and the account is left
+    to be used by its NT hash with -H instead.
+    """
+    if len(value) % 4:  # UTF-16 needs an even number of 16-bit units
+        return None
+    try:
+        text = bytes.fromhex(value).decode("utf-16-le")
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not text or any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in text):
+        return None
+    try:
+        text.encode("utf-8")  # must be writable as a normal text-file line
+    except UnicodeEncodeError:
+        return None
+    return text
+
+
+def _sprayable_password(value: Optional[str]) -> Optional[str]:
+    """The -p plaintext for a stored secret value: the value itself, or the
+    decoded plaintext when it is a raw-hex password that decodes to clean text.
+    None when nothing is sprayable (an undecodable binary machine-account
+    password — that account is used by its NT hash with -H instead)."""
+    if value is None:
+        return None
+    return _decoded_hex_password(value) if _looks_like_hex_blob(value) else value
+
+
 def _nxc_pairs(creds: list[Credential]) -> dict[str, list[tuple[str, str]]]:
     """Build aligned (username, secret) pairs for NetExec's --no-bruteforce.
 
@@ -1562,6 +1610,12 @@ def _nxc_pairs(creds: list[Credential]) -> dict[str, list[tuple[str, str]]]:
     type, so a cracked NT hash yields both a hash pair and a password pair.
     Each list is de-duplicated on the whole (username, secret) pair, so the
     same account can appear more than once with different secrets.
+
+    A Kerberos password kept as raw hex is decoded to a -p pair only when it is
+    clean text (see _decoded_hex_password). A machine / gMSA account's random
+    binary password cannot be — so it is not sprayed as -p (which would only burn
+    failed logons) and instead appears in the hash pairs via its NT hash, which
+    is its usable -H secret.
     """
     passwords: list[tuple[str, str]] = []
     hashes: list[tuple[str, str]] = []
@@ -1575,6 +1629,11 @@ def _nxc_pairs(creds: list[Credential]) -> dict[str, list[tuple[str, str]]]:
         if pair not in seen:
             seen.add(pair)
             bucket.append(pair)
+
+    def _add_pw(user: str, value: Optional[str]) -> None:
+        # Raw-hex Kerberos passwords are decoded to plaintext when they are clean
+        # text, else dropped from -p (the account is used by its NT hash).
+        _add(passwords, seen_pw, user, _sprayable_password(value))
 
     for c in creds:
         uname = (c.username or "").strip()
@@ -1590,8 +1649,8 @@ def _nxc_pairs(creds: list[Credential]) -> dict[str, list[tuple[str, str]]]:
                 seen_pw.add((uname, ""))
                 passwords.append((uname, ""))
         elif c.secret_type in _PASSWORD_SECRET_TYPES:
-            _add(passwords, seen_pw, uname, secret)
-        _add(passwords, seen_pw, uname, _decrypt_or_none(c.cracked_encrypted))
+            _add_pw(uname, secret)
+        _add_pw(uname, _decrypt_or_none(c.cracked_encrypted))
 
     passwords.sort(key=lambda p: (p[0].lower(), p[1].lower()))
     hashes.sort(key=lambda p: (p[0].lower(), p[1]))
@@ -1611,6 +1670,11 @@ def _nxc_wordlists(creds: list[Credential]) -> dict[str, list[str]]:
     (tickets download separately, SSH keys aren't a NetExec input). A cracked
     plaintext is treated as a password whatever the stored secret's type, so a
     cracked NT hash contributes both its hash and the recovered password.
+
+    A Kerberos password kept as raw hex is decoded to a -p plaintext only when
+    it is clean text (see _decoded_hex_password). A machine / gMSA account's
+    random binary password cannot be, so it is left out of the -p list; its NT
+    hash still goes to the -H list, which is its usable secret.
     """
     users: dict[str, str] = {}      # lowercased name -> first-seen casing
     passwords: list[str] = []
@@ -1639,8 +1703,8 @@ def _nxc_wordlists(creds: list[Credential]) -> dict[str, list[str]]:
                 seen_pw.add("")
                 passwords.append("")
         elif c.secret_type in _PASSWORD_SECRET_TYPES:
-            _add_password(secret)
-        _add_password(_decrypt_or_none(c.cracked_encrypted))
+            _add_password(_sprayable_password(secret))
+        _add_password(_sprayable_password(_decrypt_or_none(c.cracked_encrypted)))
 
     return {
         "usernames": sorted(users.values(), key=str.lower),
@@ -1747,6 +1811,8 @@ def credentials_page(request: Request, session: Session = Depends(get_session)):
                 {"c": c, "secret": secret, "cracked": cracked,
                  "protos": ", ".join(protos) or "—",
                  "blank_pw": blank_pw,
+                 "secret_is_hex": _looks_like_hex_blob(secret),
+                 "cracked_is_hex": _looks_like_hex_blob(cracked),
                  "is_ticket": bool(c.ticket_filename),
                  "analysis": _analyze_ticket(c.ticket_filename, _ticket_bytes(c)) if c.ticket_filename else None}
             )
